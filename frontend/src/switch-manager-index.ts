@@ -16,6 +16,8 @@ import {
   showToast,
   showDialog,
   assetUrl,
+  confirmLegacyActivation,
+  openFarhomeConfiguration,
 } from "./helpers";
 
 import "./dialogs/blueprint-selector";
@@ -299,12 +301,7 @@ export class SwitchManagerIndex extends LitElement {
 
   private async _toggleEnabled(switchId: string, currentEnabled: boolean) {
     if (!currentEnabled) {
-      showDialog(this, "switch-manager-dialog-confirm", () => import("./dialogs/confirm"), {
-        title: "Attivare il pulsante?",
-        text: "Verifica dispositivo, blueprint e automazioni concorrenti. Le automazioni esterne non verranno disattivate.",
-        confirmText: "Ho verificato, attiva", dismissText: "Annulla",
-        confirm: () => this._applyEnabled(switchId, true),
-      });
+      await confirmLegacyActivation(this, this.hass, switchId, () => this._applyEnabled(switchId, true));
       return;
     }
     await this._applyEnabled(switchId, false);
@@ -322,7 +319,8 @@ export class SwitchManagerIndex extends LitElement {
       this._populateSwitches();
       showToast(this, `Switch ${res.enabled ? "Enabled" : "Disabled"}`);
     } catch (e: any) {
-      showToast(this, e.message);
+      if (enabled && e.code === "activation_blocked" && this.isConnected) openFarhomeConfiguration(switchId);
+      else showToast(this, e.message);
     }
   }
 

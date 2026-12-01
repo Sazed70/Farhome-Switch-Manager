@@ -30,6 +30,7 @@ try:
           await customElements.whenDefined('switch-manager-index');
           window.calls = [];
           window.testRevision = 1;
+          window.activationBinding = null;
           const config = {id:'0',name:'Synthetic',enabled:false,identifier:'demo/action',rotate:0,variables:{},valid_blueprint:true,is_mismatch:false,
             blueprint:{id:'synthetic',name:'Synthetic',service:'Zigbee2MQTT',has_image:false,buttons:[{actions:[{title:'single'}]}]},
             buttons:[{actions:[{sequence:[],mode:'restart',loop:false,loop_interval:250}]}]};
@@ -37,7 +38,7 @@ try:
             window.calls.push(structuredClone(msg));
             if(msg.type==='switch_manager/config/save'||msg.type==='switch_manager/config/enabled')window.testRevision++;
             return {configs:{'0':structuredClone(config)},config:structuredClone(config),config_id:msg.type==='switch_manager/config/duplicate'?'1':'0',enabled:false,
-              revision:'revision-'+window.testRevision,revisions:{'0':'revision-'+window.testRevision}};
+              revision:'revision-'+window.testRevision,revisions:{'0':'revision-'+window.testRevision},metadata:activationBinding};
           }};
           window.editor = document.createElement('switch-manager-switch-editor');
           editor.hass=testHass;editor.params={id:'0'};editor._loadConfig();
@@ -71,6 +72,31 @@ try:
         page.wait_for_function('!editor._block_save')
         assert page.evaluate('editor.config.name') == 'Edited while saving'
         assert page.evaluate('editor._dirty') is True
+        page.evaluate('''() => {
+          editor._dirty = false;
+          document.body.append(index, editor);
+          window.activationDialogs = [];
+          for (const component of [index, editor]) {
+            component.addEventListener('show-dialog', event => activationDialogs.push(event.detail.dialogParams.title));
+          }
+          index._toggleEnabled('0', false);
+        }''')
+        page.wait_for_function("location.pathname === '/switch_manager/configuration/0'", timeout=5000)
+        assert page.evaluate('activationDialogs.length') == 0
+        page.evaluate("""() => {
+          history.replaceState(null, '', '/switch_manager/edit/0');
+          editor._toggleEnabled();
+        }""")
+        page.wait_for_function("location.pathname === '/switch_manager/configuration/0'", timeout=5000)
+        assert page.evaluate('activationDialogs.length') == 0
+        page.evaluate("""() => {
+          history.replaceState(null, '', '/switch_manager/legacy');
+          window.activationBinding = {device_id:'device', verified:true};
+          index._toggleEnabled('0', false);
+        }""")
+        page.wait_for_function('activationDialogs.length === 1', timeout=5000)
+        assert page.evaluate('location.pathname') == '/switch_manager/legacy'
+        assert page.evaluate("calls.filter(x=>x.type==='switch_manager/config/enabled').length") == 1
         print(json.dumps({'legacy_save_revisions': [msg['expected_revision'] for msg in saves], 'legacy_mutation_revisions': [msg['expected_revision'] for msg in mutations]}))
         browser.close()
 finally:

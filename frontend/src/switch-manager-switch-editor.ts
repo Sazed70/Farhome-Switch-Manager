@@ -21,6 +21,8 @@ import {
   showToast,
   showDialog,
   assetUrl,
+  confirmLegacyActivation,
+  openFarhomeConfiguration,
 } from "./helpers";
 
 import "./switch-manager-button-actions";
@@ -662,35 +664,37 @@ export class SwitchManagerSwitchEditor extends LitElement {
   }
 
   private _toggleEnabled() {
-    if (!this.config || this.is_new) return;
+    if (!this.config || this.config.id == null || this.is_new) return;
     if (this._dirty || this._block_save) {
       showToast(this, "Salva o annulla le modifiche prima di cambiare attivazione.");
       return;
     }
     if (!this.config.enabled) {
-      showDialog(this, "switch-manager-dialog-confirm", () => import("./dialogs/confirm"), {
-        title: "Attivare il pulsante?",
-        text: "Verifica dispositivo, blueprint e automazioni concorrenti. Le automazioni esterne non verranno disattivate.",
-        confirmText: "Ho verificato, attiva", dismissText: "Annulla",
-        confirm: () => this._applyEnabled(true),
-      });
+      const configId = String(this.config.id);
+      void confirmLegacyActivation(this, this.hass, configId, () => this._applyEnabled(true),
+        () => this.isConnected && String(this.config?.id) === configId && !this._dirty && !this._block_save);
       return;
     }
     void this._applyEnabled(false);
   }
 
   private async _applyEnabled(enabled: boolean) {
+    const configId = this.config!.id;
     this._block_save = true;
     try {
       const res = await this.hass.callWS<SaveConfigResponse>({
-        type: wsType("config/enabled"), enabled, config_id: this.config!.id,
+        type: wsType("config/enabled"), enabled, config_id: configId,
         expected_revision: this._revision, conflict_check: enabled,
       });
       this._revision = res.revision;
       this._setConfig(res.config);
     } catch (err: any) {
-      this._errors = err.message;
-      showToast(this, err.message);
+      if (enabled && err.code === "activation_blocked" && this.isConnected) {
+        openFarhomeConfiguration(String(configId));
+      } else {
+        this._errors = err.message;
+        showToast(this, err.message);
+      }
     } finally {
       this._block_save = false;
     }

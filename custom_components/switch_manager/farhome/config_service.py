@@ -196,12 +196,12 @@ async def _save_and_replace_runtime(hass, config_id, data, blueprint, patch):
         candidate.unload()
         raise
 
-    if old is not None:
-        old.setEnabled(False)
-    candidate.setEnabled(data['enabled'])
-    configs[str(config_id)] = candidate
-    if old is not None:
-        old.unload()
+    try:
+        if old is not None:
+            await old.async_deactivate(unload=True)
+    finally:
+        candidate.setEnabled(data['enabled'])
+        configs[str(config_id)] = candidate
 
 
 async def _save_locked(hass, config, binding, expected_revision, *, fix_mismatch=False, quick_actions=None, selector_actions=None):
@@ -320,8 +320,7 @@ async def async_set_enabled(hass, config_id, enabled, expected_revision, conflic
                 data['blueprint'] = data['blueprint']['id']
             data['enabled'] = False
             await _persist(hass, str(config_id), data, {})
-            configs[str(config_id)].setEnabled(False)
-            await configs[str(config_id)].start()
+            await configs[str(config_id)].async_deactivate()
             return _read(hass, config_id)
         if current['config']['is_mismatch']:
             raise FarhomeError('activation_blocked', 'Verifica il riallineamento dei gesti prima di attivare.')
@@ -361,7 +360,7 @@ async def async_delete_config(hass, config_id, expected_revision):
     async with metadata.config_lock:
         _check_revision(hass, config_id, expected_revision)
         await _persist(hass, str(config_id), None, {'bindings': {str(config_id): None}}, delete=True)
-        configs.pop(str(config_id)).unload()
+        await configs.pop(str(config_id)).async_deactivate(unload=True)
         return {'deleted': str(config_id)}
 
 

@@ -1,6 +1,8 @@
 # Farhome modifications 2026-11-06: load separate metadata and administrative APIs.
 from __future__ import annotations
 
+import asyncio
+
 import voluptuous as vol
 from homeassistant.config import format_schema_error
 from homeassistant.core import HomeAssistant, callback
@@ -64,8 +66,7 @@ async def async_setup( hass: HomeAssistant, config: ConfigType ):
             blueprints = await _load_blueprint_catalog(hass)
             await domain_data[CONF_STORE].load()
             previous_switches = domain_data[CONF_MANAGED_SWITCHES]
-            for switch in previous_switches.values():
-                switch.unload()
+            await asyncio.gather(*(switch.async_deactivate(unload=True) for switch in previous_switches.values()))
             domain_data[CONF_BLUEPRINTS] = blueprints
             domain_data[CONF_MANAGED_SWITCHES] = {}
             domain_data.pop('farhome_z2m_cache', None)
@@ -109,8 +110,8 @@ async def async_unload_entry( hass: HomeAssistant, config_entry ):
     domain_data = hass.data.get(DOMAIN, {})
     farhome = domain_data.get('farhome')
     async def _unload_switches():
-        for switch_id in list(domain_data.get(CONF_MANAGED_SWITCHES, {})):
-            domain_data[CONF_MANAGED_SWITCHES][switch_id].unload()
+        switches = domain_data.get(CONF_MANAGED_SWITCHES, {})
+        await asyncio.gather(*(switch.async_deactivate(unload=True) for switch in switches.values()))
         domain_data[CONF_MANAGED_SWITCHES] = {}
         domain_data['entry_unloaded'] = True
 

@@ -34,14 +34,28 @@ export class FarhomePanel extends LitElement{
   disconnectedCallback(){super.disconnectedCallback();window.removeEventListener('beforeunload',this.beforeUnload);}
   protected firstUpdated(){this.path=this.route?.path||'';this.refresh();}
   protected updated(changed:Map<string,unknown>){
-    if(changed.has('route')&&this.snapshot&&this.route?.path!==this.path)this.navigate(this.route?.path||'',true);
+    if(changed.has('route')&&this.route?.path!==this.path)this.navigate(this.route?.path||'',true);
     if(changed.has('pending'))syncModalDialog(this.leaveDialog,!!this.pending);
   }
   allowRoute(path:string){if(this.dirty||this.editor?.saving){this.pending=path;return false;}return true;}
   private get api(){return new FarhomeApi(this.hass);}
   private get parts(){return this.path.split('/').filter(Boolean).map(part=>{try{return decodeURIComponent(part);}catch{return part;}});}
-  private get area(){return this.parts[1]||this.snapshot?.areas[0]?.id||NONE;}
-  private get deviceId(){return this.parts[2]==='device'?this.parts[3]:undefined;}
+  private get configurationId(){return this.parts[0]==='configuration'?this.parts[1]:undefined;}
+  private get configurationController(){
+    const id=this.configurationId;
+    return id?this.snapshot?.controllers.find(item=>item.config_ids.includes(id)):undefined;
+  }
+  private get area(){
+    if(this.configurationId){
+      const controller=this.configurationController;
+      return controller?controller.area_id||NONE:UNASSOCIATED;
+    }
+    return this.parts[1]||this.snapshot?.areas[0]?.id||NONE;
+  }
+  private get deviceId(){
+    if(this.configurationId)return this.configurationController?.device_id;
+    return this.parts[2]==='device'?this.parts[3]:undefined;
+  }
   private roomPath(area:string){return `/rooms/${encodeURIComponent(area)}`;}
   async refresh(){this.loading=true;this.error=undefined;try{this.snapshot=await this.api.snapshot();}catch(err){this.error=errorKey(err,'load_error');}finally{this.loading=false;}}
   private commitPath(path:string,external=false){this.path=path;this.pending='';this.dirty=false;if(!external){history.pushState(null,'','/switch_manager'+path);window.dispatchEvent(new CustomEvent('location-changed'));}}
@@ -71,6 +85,9 @@ export class FarhomePanel extends LitElement{
     const snapshot=this.snapshot;
     const selected=snapshot?.controllers.find(item=>item.device_id===this.deviceId);
     const controllers=snapshot?.controllers.filter(item=>(item.area_id||NONE)===this.area)||[];
+    const unassociated=snapshot?.unassociated_configs||[];
+    const requestedAssociation=unassociated.find(item=>item.config_id===this.configurationId);
+    const visibleAssociations=requestedAssociation?[requestedAssociation]:unassociated;
     const roomName=this.area===NONE?this.text('no_room'):this.area===UNASSOCIATED?this.text('unassociated'):snapshot?.areas.find(item=>item.id===this.area)?.name||this.text('rooms');
     const rooms=[...(snapshot?.areas||[]),{id:NONE,name:this.text('no_room')},{id:UNASSOCIATED,name:this.text('unassociated')}];
     const roomCount=(id:string)=>id===UNASSOCIATED?snapshot?.unassociated_configs.length||0:snapshot?.controllers.filter(item=>(item.area_id||NONE)===id).length||0;
@@ -80,10 +97,10 @@ export class FarhomePanel extends LitElement{
       ${!snapshot&&this.loading?html`<p class="placeholder" role="status">${this.text('loading')}</p>`:nothing}
       ${snapshot?html`<nav aria-label=${this.text('rooms')}>${rooms.map(room=>html`<button aria-label=${room.name} aria-current=${room.id===this.area?'page':nothing} @click=${()=>this.navigate(this.roomPath(room.id))}><span>${room.name}</span><span class="room-count" aria-hidden="true">${roomCount(room.id)}</span></button>`)}</nav>
         ${snapshot.warnings.length?html`<p class="warnings muted">${snapshot.warnings.map(code=>this.text(warningKey(code))).join(' · ')}</p>`:nothing}
-        <div class="workspace"><section class="inventory" aria-label=${roomName}><div class="room-heading"><div><h2>${roomName}</h2><small class="muted">${roomCount(this.area)} ${this.area===UNASSOCIATED?this.text('config_count_many'):''}</small></div><button @click=${()=>this.add=!this.add}>${this.text('add_button')}</button></div>
+        <div class="workspace"><section class="inventory" aria-label=${roomName}><div class="room-heading"><div><h2>${roomName}</h2><small class="muted">${this.area===UNASSOCIATED?visibleAssociations.length:roomCount(this.area)} ${this.area===UNASSOCIATED?this.text(visibleAssociations.length===1?'config_count_one':'config_count_many'):''}</small></div><button @click=${()=>this.add=!this.add}>${this.text('add_button')}</button></div>
           ${this.add?html`<form class="stack manual" @submit=${(e:Event)=>{e.preventDefault();if(this.adding)this.metadata({controllers:{[this.adding]:{...snapshot.metadata.controllers[this.adding],manual:true}}});}}><label>${this.text('registered_device')}<select required .value=${this.adding} @change=${(e:Event)=>this.adding=(e.target as HTMLSelectElement).value}><option value="">${this.text('choose')}</option>${snapshot.available_devices.map(device=>html`<option value=${device.id}>${device.name_by_user||device.name||device.id} · ${device.model||''}</option>`)}</select></label><button type="submit" ?disabled=${this.mutation||!this.adding}>${this.text('add_to_list')}</button></form>`:nothing}
-          ${this.area===UNASSOCIATED?html`${snapshot.unassociated_configs.length?snapshot.unassociated_configs.map(config=>html`<form class="stack unassociated" @submit=${(e:Event)=>{e.preventDefault();const device_id=this.associations.get(config.config_id);if(device_id)this.metadata({bindings:{[config.config_id]:{...snapshot.metadata.bindings[config.config_id],device_id,verified:false,conflicts_checked:false}}});}}><h3>${config.name}</h3><label>${this.text('associate_device')}<select required @change=${(e:Event)=>this.associations.set(config.config_id,(e.target as HTMLSelectElement).value)}><option value="">${this.text('choose')}</option>${snapshot.controllers.map(item=>html`<option value=${item.device_id}>${item.name}</option>`)}</select></label><button type="submit" ?disabled=${this.mutation}>${this.text('link_config')}</button></form>`):html`<p class="placeholder">${this.text('no_unassociated')}</p>`}`:html`${this.group(controllers).map(([name,items])=>html`<section class="model-group"><h3>${name}</h3>${items.map(item=>this.deviceRow(item))}</section>`)}${!controllers.length?html`<p class="placeholder">${this.text('empty_room')}</p>`:nothing}`}
-        </section><section class="detail">${selected?html`<button class="mobile-back" @click=${()=>this.navigate(this.roomPath(this.area))}>${this.text('back')} · ${roomName}</button><farhome-device-editor .hass=${this.hass} .controller=${selected} .route=${this.route} .narrow=${this.narrow} .areas=${snapshot.areas} @dirty-changed=${(e:CustomEvent)=>{this.dirty=e.detail.dirty;this.requestUpdate();}} @save=${()=>this.refresh()} @delete=${()=>this.refresh()}></farhome-device-editor>${selected.image&&/^https:\/\//.test(selected.image.source_url)?html`<p class="credit"><a href=${selected.image.source_url} target="_blank" rel="noopener noreferrer">${selected.image.source_label==='Zigbee2MQTT · personalizzata'?this.text('custom_zigbee2mqtt_image'):selected.image.source_label}</a></p>`:nothing}`:html`<p class="placeholder">${this.text('select_device')}</p>`}</section></div>
+          ${this.area===UNASSOCIATED?html`${visibleAssociations.length?visibleAssociations.map(config=>html`<form class="stack unassociated" @submit=${(e:Event)=>{e.preventDefault();const device_id=this.associations.get(config.config_id);if(device_id)this.metadata({bindings:{[config.config_id]:{...snapshot.metadata.bindings[config.config_id],device_id,verified:false,conflicts_checked:false}}});}}><h3>${config.name}</h3><label>${this.text('associate_device')}<select required @change=${(e:Event)=>this.associations.set(config.config_id,(e.target as HTMLSelectElement).value)}><option value="">${this.text('choose')}</option>${snapshot.controllers.map(item=>html`<option value=${item.device_id}>${item.name}</option>`)}</select></label><button type="submit" ?disabled=${this.mutation}>${this.text('link_config')}</button></form>`):html`<p class="placeholder">${this.text('no_unassociated')}</p>`}`:html`${this.group(controllers).map(([name,items])=>html`<section class="model-group"><h3>${name}</h3>${items.map(item=>this.deviceRow(item))}</section>`)}${!controllers.length?html`<p class="placeholder">${this.text('empty_room')}</p>`:nothing}`}
+        </section><section class="detail">${selected?html`<button class="mobile-back" @click=${()=>this.navigate(this.roomPath(this.area))}>${this.text('back')} · ${roomName}</button><farhome-device-editor .hass=${this.hass} .controller=${selected} .route=${this.route} .configurationId=${this.configurationId} .narrow=${this.narrow} .areas=${snapshot.areas} @dirty-changed=${(e:CustomEvent)=>{this.dirty=e.detail.dirty;this.requestUpdate();}} @save=${()=>this.refresh()} @delete=${()=>this.refresh()}></farhome-device-editor>${selected.image&&/^https:\/\//.test(selected.image.source_url)?html`<p class="credit"><a href=${selected.image.source_url} target="_blank" rel="noopener noreferrer">${selected.image.source_label==='Zigbee2MQTT · personalizzata'?this.text('custom_zigbee2mqtt_image'):selected.image.source_label}</a></p>`:nothing}`:html`<p class="placeholder">${this.text('select_device')}</p>`}</section></div>
       `:nothing}
       <dialog class="leave-dialog" aria-label=${this.text('dirty')} @cancel=${(e:Event)=>{e.preventDefault();this.stay();}}>
         <h3>${this.text('dirty')}</h3>

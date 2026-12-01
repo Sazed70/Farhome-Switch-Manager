@@ -81,8 +81,50 @@ try:
         expect(search).to_have_value('')
         expect(identifier).to_have_value('')
         page.locator('[data-device="many"]').click()
-        expect(page.get_by_label('Configurazione')).to_be_visible()
+        configuration = page.get_by_role('combobox', name='Configurazione')
+        expect(configuration).to_be_visible()
+        expect(configuration).to_have_value('')
         expect(page.locator('farhome-device-editor [data-gesture]')).to_have_count(0)
+        configuration.select_option('2')
+        expect(page.get_by_label('Nome', exact=True)).to_have_value('A')
+        page.evaluate("""() => {
+            window.originalConfigRequest = testHass.callWS;
+            testHass.callWS = async msg => {
+                if (msg.type.endsWith('/config/get') && msg.config_id === '3') {
+                    await new Promise((resolve, reject) => {
+                        window.finishConfigRequest = success => {
+                            if (success) resolve();
+                            else reject({code: 'read_error'});
+                        };
+                    });
+                }
+                return originalConfigRequest(msg);
+            };
+        }""")
+        configuration.select_option('3')
+        expect(page.get_by_role('status').filter(has_text='Caricamento…')).to_be_visible()
+        expect(configuration).to_be_disabled()
+        expect(page.get_by_label('Nome', exact=True)).to_have_count(0)
+        expect(page.get_by_role('button', name='Disattiva configurazione')).to_have_count(0)
+        page.evaluate('finishConfigRequest(false)')
+        expect(page.get_by_role('alert')).to_contain_text('Lettura non riuscita')
+        expect(configuration).to_have_value('2')
+        expect(configuration).to_be_enabled()
+        expect(page.get_by_label('Nome', exact=True)).to_have_value('A')
+        page.evaluate('window.finishConfigRequest = null')
+        configuration.select_option('3')
+        page.wait_for_function("typeof finishConfigRequest === 'function'")
+        page.evaluate('finishConfigRequest(true)')
+        expect(page.get_by_label('Nome', exact=True)).to_have_value('B')
+        expect(configuration).to_have_value('3')
+        page.evaluate('() => { testHass.callWS = originalConfigRequest; }')
+        page.evaluate("panel.route = {path:'/configuration/2'}")
+        expect(configuration).to_have_value('2')
+        expect(page.get_by_label('Nome', exact=True)).to_have_value('A')
+        page.evaluate("panel.route = {path:'/configuration/5'}")
+        expect(page.get_by_role('heading', name='Da associare', exact=True)).to_be_visible()
+        expect(page.get_by_role('heading', name='Da collegare', exact=True)).to_be_visible()
+        page.get_by_role('button', name='Studio', exact=True).click()
         page.locator('[data-device="knob"]').click()
         expect(page.locator('[data-gesture]')).to_have_count(5)
         expect(page.get_by_label('Modalità', exact=True)).to_have_value('restart')

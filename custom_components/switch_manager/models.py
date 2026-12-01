@@ -3,6 +3,7 @@ import copy
 import json
 import re
 import time
+from collections import deque
 
 import homeassistant.helpers.config_validation as cv
 from homeassistant.components.mqtt.client import async_subscribe as mqtt_subscribe
@@ -14,6 +15,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.condition import async_template as template_condition
 from homeassistant.helpers.script import (
+    DEFAULT_MAX,
     DEFAULT_SCRIPT_MODE,
     Script,
     async_validate_actions_config,
@@ -67,6 +69,8 @@ def format_event_entity_state( hass: HomeAssistant, event: Event, *, expected_de
     new_state = event.data.get('new_state')
     old_state = event.data.get('old_state')
     if new_state is None or old_state is None:
+        return None
+    if new_state.state == old_state.state:
         return None
     if new_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN) or old_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
         return None
@@ -143,6 +147,7 @@ def presses_from_event( attributes ) -> int:
     return 1
 
 MAX_SCALE = 50
+FEEDBACK_DRAIN_SECONDS = 2
 
 def _scale_number( value, factor ):
     """Multiply a numeric (or numeric string) value by factor, keeping its type.
@@ -585,11 +590,14 @@ class ManagedSwitchConfigButtonAction:
         self.loop_interval = int(config.get('loop_interval', LOOP_INTERVAL_DEFAULT))
         self.blueprint: BlueprintButtonAction = blueprint_action
 
-        if self.mode != 'queued' and not self.loop:
-            from .farhome.selector import is_selector_feedback
+        from .farhome.selector import is_selector_feedback
 
-            if is_selector_feedback(self.sequence):
-                self.mode = 'queued'
+        self._feedback_queue: deque[tuple[dict, Context]] | None = None
+        self._feedback_task: asyncio.Task | None = None
+        self._feedback_running = False
+        if not self.loop and is_selector_feedback(self.sequence):
+            self.mode = 'queued'
+            self._feedback_queue = deque()
 
         self.script: Script = None
         self.active = bool(self.sequence)
@@ -677,6 +685,38 @@ class ManagedSwitchConfigButtonAction:
         except (TypeError, ValueError):
             factor = 1
         return min(max(1, factor), MAX_SCALE)
+
+    def schedule(self, data, context, factor):
+        queue = self._feedback_queue
+        if queue is None:
+            self._hass.async_create_task(self.run(data, context, factor))
+            return
+        # Keep each feedback pair in its own run so teardown can discard the
+        # pending gestures without asking Home Assistant to stop the active run.
+        available = DEFAULT_MAX - len(queue) - int(self._feedback_running)
+        if factor > available:
+            LOGGER.warning("Feedback queue full for switch %s", self.switch_id)
+        queue.extend((data, context) for _ in range(min(factor, available)))
+        if queue and (self._feedback_task is None or self._feedback_task.done()):
+            self._feedback_task = self._hass.async_create_task(self._run_feedback_queue(queue))
+
+    async def _run_feedback_queue(self, queue):
+        self._feedback_running = True
+        try:
+            while queue:
+                data, context = queue.popleft()
+                try:
+                    await self.run(data, context)
+                except Exception:  # noqa: BLE001 - a failed run must not consume later gestures.
+                    LOGGER.exception("Feedback failed for switch %s", self.switch_id)
+        finally:
+            self._feedback_running = False
+            self._feedback_task = None
+
+    def discard_pending_feedback(self):
+        if self._feedback_queue is not None:
+            self._feedback_queue.clear()
+        return self._feedback_task
 
     async def run( self, data, context, factor: int = 1 ):
         if not self.script:
@@ -957,9 +997,7 @@ class ManagedSwitchConfig:
                         continue
                     # A release event must end a running loop before its own sequence runs.
                     button.release( action_index )
-                    self._hass.async_create_task(
-                        action.run( data={ "data": data }, context=context, factor=action.scale_factor( data ) )
-                    )
+                    action.schedule({"data": data}, context, action.scale_factor(data))
                     self.button_last_state[button_index] = {
                         "action": action_index,
                         "title": action.blueprint.title,
@@ -977,6 +1015,26 @@ class ManagedSwitchConfig:
             await asyncio.gather(*pending, return_exceptions=True)
 
         self._event_listeners = await create_event_listeners( self._hass, self.blueprint, self.identifier, _processIncoming, identifier=self.identifier )
+
+    async def async_deactivate(self, *, unload=False):
+        """Stop receiving events and give only the current feedback time to finish."""
+        self.enabled = False
+        self._remove_event_listeners()
+        feedback = [
+            task for button in self.buttons for action in button.actions
+            if (task := action.discard_pending_feedback()) is not None
+        ]
+        try:
+            if feedback:
+                self.stop_running_scripts(keep_feedback=True)
+                _, pending = await asyncio.wait(feedback, timeout=FEEDBACK_DRAIN_SECONDS)
+                if pending:
+                    LOGGER.warning("Feedback did not finish before stopping switch %s", self.id)
+        finally:
+            if unload:
+                self.unload()
+            else:
+                self.stop()
 
     def stop(self):
         # Restart-safe teardown: cancel in-flight runs but keep Script objects reusable
@@ -998,17 +1056,19 @@ class ManagedSwitchConfig:
                 listener()
             self._event_listeners = []
 
-    def stop_running_scripts( self ):
+    def stop_running_scripts(self, *, keep_feedback=False):
         for button in self.buttons:
             for action in button.actions:
+                feedback = action.discard_pending_feedback()
                 action.stop_loop()
-                if action.script:
+                if action.script and not (keep_feedback and feedback is not None):
                     self._hass.async_create_task( action.script.async_stop() )
 
     def unload_scripts( self ):
         for button in self.buttons:
             for action in button.actions:
                 action.active = False
+                action.discard_pending_feedback()
                 action.stop_loop()
                 if action._init_task is not None and not action._init_task.done():
                     action._init_task.cancel()

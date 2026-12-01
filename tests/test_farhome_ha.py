@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import unittest
@@ -5,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from homeassistant.core import Context, CoreState, HomeAssistant
+from homeassistant.core import Context, CoreState, Event, HomeAssistant, State
 from homeassistant.exceptions import Unauthorized
 from homeassistant.util.file import WriteError
 
@@ -20,13 +21,20 @@ from custom_components.switch_manager.const import (
     CONF_STORE,
     DOMAIN,
 )
+from custom_components.switch_manager.farhome.config_service import (
+    async_delete_config,
+    async_read_config,
+    async_save_config,
+    async_set_enabled,
+)
+from custom_components.switch_manager.farhome.selector import build_selector_action
 from custom_components.switch_manager.farhome.store import FarhomeStore
 from custom_components.switch_manager.farhome.types import config_snapshot, revision
 from custom_components.switch_manager.farhome.websocket import (
     websocket_metadata,
     websocket_snapshot,
 )
-from custom_components.switch_manager.models import Blueprint
+from custom_components.switch_manager.models import Blueprint, format_event_entity_state
 
 
 class HomeAssistantBoundaryTests(unittest.IsolatedAsyncioTestCase):
@@ -80,12 +88,71 @@ class HomeAssistantBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch('custom_components.switch_manager.async_bind_blueprint_images', AsyncMock()))
         return hass, folder
 
-    async def async_start_catalog_controller(self, hass):
+    async def async_start_catalog_controller(self, hass, action=None):
         data = {'name': 'Desk', 'enabled': True, 'blueprint': 'valid',
                 'identifier': 'desk', 'variables': {}, 'rotate': 0,
-                'buttons': [{'actions': [{'mode': 'single', 'sequence': []}]}]}
+                'buttons': [{'actions': [action or {'mode': 'single', 'sequence': []}]}]}
         await hass.data[DOMAIN][CONF_STORE].async_write_config('0', data)
         await hass.services.async_call(DOMAIN, 'reload', blocking=True)
+
+    async def test_runtime_changes_finish_current_feedback_and_drop_queued_presses(self):
+        for operation in ('disable', 'save', 'reload', 'delete', 'unload'):
+            with self.subTest(operation=operation):
+                await self.async_test_feedback(operation)
+
+    async def test_feedback_queue_processes_rapid_presses_in_order(self):
+        await self.async_test_feedback('run')
+
+    async def async_test_feedback(self, operation):
+        helper = 'input_select.feedback'
+        with tempfile.TemporaryDirectory() as path:
+            hass, _ = await self.async_setup_catalog(path)
+            toggles = []
+            first_toggle = asyncio.Event()
+            hass.states.async_set(helper, 'light.a', {'options': ['light.a', 'light.b']})
+            for entity_id in ('light.a', 'light.b'):
+                hass.states.async_set(entity_id, 'on')
+
+            async def select_next(call):
+                state = hass.states.get(helper)
+                selected = 'light.b' if state.state == 'light.a' else 'light.a'
+                hass.states.async_set(helper, selected, dict(state.attributes))
+
+            async def toggle(call):
+                entity_id, = call.data['entity_id']
+                state = hass.states.get(entity_id)
+                hass.states.async_set(entity_id, 'off' if state.state == 'on' else 'on')
+                toggles.append(entity_id)
+                first_toggle.set()
+
+            hass.services.async_register('input_select', 'select_next', select_next)
+            hass.services.async_register('light', 'toggle', toggle)
+            await self.async_start_catalog_controller(hass, build_selector_action(helper, 'next'))
+            current = await async_read_config(hass, '0')
+            hass.bus.async_fire('test_press', {'key': 'desk'})
+            await asyncio.wait_for(first_toggle.wait(), 2)
+            for _ in range(2):
+                hass.bus.async_fire('test_press', {'key': 'desk'})
+            await asyncio.sleep(0)
+            async with asyncio.timeout(4):
+                if operation == 'disable':
+                    await async_set_enabled(hass, '0', False, current['revision'])
+                elif operation == 'save':
+                    await async_save_config(hass, {**current['config'], 'name': 'Edited'}, None, current['revision'])
+                elif operation == 'reload':
+                    await hass.services.async_call(DOMAIN, 'reload', blocking=True)
+                elif operation == 'delete':
+                    await async_delete_config(hass, '0', current['revision'])
+                elif operation == 'unload':
+                    with patch('custom_components.switch_manager.async_remove_view'):
+                        await async_unload_entry(hass, SimpleNamespace())
+                if operation != 'run':
+                    self.assertEqual(toggles, ['light.b', 'light.b'])
+                await hass.async_block_till_done()
+            expected = ['light.b', 'light.b', 'light.a', 'light.a', 'light.b', 'light.b'] if operation == 'run' else ['light.b', 'light.b']
+            self.assertEqual(toggles, expected)
+            self.assertEqual(hass.states.get('light.b').state, 'on')
+            self.assertEqual(hass.states.get(helper).state, 'light.b')
 
     async def test_reload_skips_invalid_blueprints_and_keeps_valid_controller(self):
         with tempfile.TemporaryDirectory() as path:
@@ -178,7 +245,7 @@ class HomeAssistantBoundaryTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as path:
             hass = HomeAssistant(path)
             try:
-                fake_switch = SimpleNamespace(unload=lambda: None)
+                fake_switch = SimpleNamespace(async_deactivate=AsyncMock())
                 hass.data[DOMAIN] = {
                     CONF_STORE: SimpleNamespace(get_managed_switches=AsyncMock(return_value={})),
                     CONF_MANAGED_SWITCHES: {"0": fake_switch},
@@ -202,7 +269,6 @@ class HomeAssistantBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         from custom_components.switch_manager.models import (
             async_discover_zigbee2mqtt_instances,
-            format_event_entity_state,
         )
 
         async def fake_subscribe(hass, topic, callback):
@@ -226,3 +292,17 @@ class HomeAssistantBoundaryTests(unittest.IsolatedAsyncioTestCase):
         })
         with patch("custom_components.switch_manager.models.er.async_get", return_value=fake_er):
             self.assertIsNone(format_event_entity_state(SimpleNamespace(), event, expected_device_id="my_device"))
+
+    def test_event_entity_requires_a_new_timestamp_even_for_the_same_gesture(self):
+        entity_id = 'event.button'
+        old = State(entity_id, '2026-12-01T10:00:00+00:00', {'event_type': 'press'})
+        attributes_changed = State(entity_id, old.state, {'event_type': 'press', 'icon': 'mdi:gesture-tap'})
+        next_press = State(entity_id, '2026-12-01T10:00:01+00:00', {'event_type': 'press'})
+        fake_registry = SimpleNamespace(async_get=lambda _: None)
+        with patch('custom_components.switch_manager.models.er.async_get', return_value=fake_registry):
+            event = Event('state_changed', {'old_state': old, 'new_state': attributes_changed})
+            self.assertIsNone(format_event_entity_state(SimpleNamespace(), event))
+            event = Event('state_changed', {'old_state': attributes_changed, 'new_state': next_press})
+            data = format_event_entity_state(SimpleNamespace(), event)
+            self.assertEqual(data['state'], next_press.state)
+            self.assertEqual(data['event_type'], 'press')

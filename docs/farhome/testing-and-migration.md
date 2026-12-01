@@ -13,7 +13,9 @@ Nessuna release applicativa.
   attese ripetute. Le associazioni MQTT ambigue richiedono conferma. Un dispositivo
   reinserito non viene automaticamente associato a una vecchia configurazione fisica.
 - Raggruppamento per produttore/modello, ordinamento locale dei nomi, una voce per
-  controller e scelta esplicita fra più configurazioni.
+  controller e scelta esplicita fra più configurazioni. Durante il caricamento
+  l’editor sospende la modifica. Se la lettura fallisce, ripristina la selezione
+  e la configurazione precedente.
 - Miniature del modello esatto dichiarato in Zigbee2MQTT o del blueprint associato,
   credito per origine e icona di riserva. Nessuna compatibilità dedotta dalla foto.
   Le immagini richiedono che il browser possa raggiungere il catalogo; percorsi
@@ -23,6 +25,8 @@ Nessuna release applicativa.
   stanza con un singolo gesto. Capacità e servizi sono validati anche sul backend.
   La velocità è disponibile per un singolo ventilatore che la supporta e viene
   rimossa passando a una stanza. Un’entità unavailable conserva il suo identificatore.
+  Per le entità `event.*`, il gesto viene elaborato quando cambia il timestamp
+  dell’evento. Un aggiornamento dei soli attributi lascia invariato il gesto.
 - Per una singola luce, **Accendi** e **Accendi / spegni** mostrano lo slider della
   luminosità, il campo **Transizione (s)** solo se supportato dalla lampadina, la
   temperatura del bianco entro i limiti della lampadina e la tavolozza
@@ -51,6 +55,9 @@ Nessuna release applicativa.
   le automazioni esterne dichiarate e i trigger Home Assistant con topic MQTT
   letterale o riferimento diretto al dispositivo. Template e gestori esterni non
   dichiarati possono richiedere una verifica a parte. Farhome non disattiva automazioni.
+  Se la configurazione non ha un’associazione verificata, il comando di
+  attivazione dell’editor originale apre la configurazione specifica in Farhome.
+  Se manca un dispositivo associato, apre la relativa scheda in **Da associare**.
 - In **Associazione e attivazione**, **Cambia blueprint** riapre il catalogo e mostra
   le azioni da riconfigurare. Le azioni vengono trasferite solo quando sorgente e
   regole dei gesti corrispondono in modo univoco. Il cambio avviene nella bozza.
@@ -67,7 +74,10 @@ Nessuna release applicativa.
   feedback visivo a doppio toggle a 500 ms (accensione breve se spenta, micro-lampeggio
   se accesa). I click ravvicinati vengono messi in coda finché termina il lampeggio
   precedente. La coda si applica anche ai lampeggi Farhome già salvati. I selettori
-  precedenti senza feedback conservano la loro modalità.
+  precedenti senza feedback conservano la loro modalità. Quando una
+  configurazione viene sostituita, disabilitata, eliminata o ricaricata, i gesti
+  in attesa vengono scartati. Il lampeggio Farhome già avviato ha fino a due
+  secondi per terminare prima dell’arresto dello script.
 - Elenco ordinato, luce attiva e iniziale distinti. «Applica elenco» è separato da
   «Salva gesti». Helper UI aggiornati tramite le API native persistenti; helper YAML
   leggibili e utilizzabili, elenco in sola lettura. La modifica di un elenco già
@@ -115,6 +125,8 @@ Screenshot temporanei a 1440/390/320 px, temi chiaro/scuro. La CI esegue entramb
 le suite, compreso ricaricamento del vero Store HA e del helper input_select.
 Il job Python usa Ubuntu 24.04, per cui GitHub Actions distribuisce Python 3.14.2,
 e basa la cache su `requirements-test.txt`.
+Il job frontend ricostruisce il pannello e fallisce se il bundle differisce
+dal file JavaScript versionato, prima di eseguire le prove browser.
 
 Prove locali: 78 test Python (su ambiente isolato WSL Debian con Python 3.14.2 e
 HA 2026.11.0), 13 test Node, controllo TypeScript, build Rollup, due suite browser

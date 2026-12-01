@@ -35,6 +35,8 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm test
       - run: npm run build
+      - name: Verify the checked-in panel bundle
+        run: git diff --exit-code -- ../custom_components/switch_manager/assets/switch_manager_panel.js
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'

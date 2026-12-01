@@ -20,6 +20,7 @@ import './thumbnail.js';
 @customElement('farhome-device-editor')
 export class FarhomeDeviceEditor extends LitElement{
   @property({attribute:false}) hass!:FarhomeHass;
+  @property({attribute:false}) configurationId?:string;
   @property({attribute:false}) controller!:Controller;
   @property({attribute:false}) route?:Route;
   @property({attribute:false}) areas: {id:string;name:string}[] = [];
@@ -136,6 +137,8 @@ export class FarhomeDeviceEditor extends LitElement{
       const previous=changed.get('controller') as Controller|undefined;
       if(previous?.device_id!==this.controller.device_id||(!this.draft&&previous.config_ids.length!==this.controller.config_ids.length))this.openController();
     }
+    if(changed.has('configurationId')&&this.configurationId&&this.configurationId!==this.pickedConfig
+      &&this.controller?.config_ids.includes(this.configurationId))this.load(this.configurationId);
     syncModalDialog(this.deleteDialog,this.deletePending&&!!this.envelope);
     syncModalDialog(this.activationDialog,this.activationPending);
     syncModalDialog(this.replaceDialog,this.replacePending);
@@ -143,15 +146,34 @@ export class FarhomeDeviceEditor extends LitElement{
   private async openController(){
     this.deletePending=false;
     this.token++;this.envelope=undefined;this.draft=undefined;this.binding=undefined;this.error=undefined;this.saved=false;this.loading=false;this.preparing=false;this.pickedConfig='';this.activationPending=false;this.creatingSelector=false;this.helperDirty=false;this.helperBusy=false;this.helperChoice='';this.quick.clear();this.selectors.clear();this.resetSetupForm();this.markDirty(false);
-    if(this.controller.config_ids.length===1){this.pickedConfig=this.controller.config_ids[0];await this.load(this.pickedConfig);}
+    const ids=this.controller.config_ids;
+    if(this.configurationId&&ids.includes(this.configurationId))await this.load(this.configurationId);
+    else if(ids.length===1)await this.load(ids[0]);
     else if(!this.controller.config_ids.length)await this.loadBlueprints();
   }
   private async loadBlueprints(){try{const result=await this.hass.callWS<{blueprints:Record<string,Blueprint>}>({type:'switch_manager/blueprints'});this.blueprints=result.blueprints;}catch(err){this.error=errorKey(err,'load_error');}}
   private adopt(value:ConfigEnvelope){
     this.deletePending=false;
-    this.envelope=value;this.draft=structuredClone(value.config);this.binding={...(value.metadata||{device_id:this.controller.device_id})};this.quick.clear();this.selectors.clear();this.markDirty(false);this.activationPending=false;this.changingBlueprint=false;this.selected='0:0';this.showAdvanced=false;this.selectorPending=false;
+    this.envelope=value;this.pickedConfig=value.config_id;this.draft=structuredClone(value.config);this.binding={...(value.metadata||{device_id:this.controller.device_id})};this.quick.clear();this.selectors.clear();this.markDirty(false);this.activationPending=false;this.changingBlueprint=false;this.selected='0:0';this.showAdvanced=false;this.selectorPending=false;
   }
-  async load(id:string){const token=++this.token;this.loading=true;this.error=undefined;try{const value=await this.api.get(id);if(token===this.token)this.adopt(value);}catch(err){if(token===this.token)this.error=errorKey(err,'load_error');}finally{if(token===this.token)this.loading=false;}}
+  async load(id:string){
+    if(!id)return;
+    const token=++this.token;
+    this.pickedConfig=id;
+    this.loading=true;
+    this.error=undefined;
+    try{
+      const value=await this.api.get(id);
+      if(token===this.token)this.adopt(value);
+    }catch(err){
+      if(token===this.token){
+        this.pickedConfig=this.envelope?.config_id??'';
+        this.error=errorKey(err,'load_error');
+      }
+    }finally{
+      if(token===this.token)this.loading=false;
+    }
+  }
   private emitDirty(){this.dispatchEvent(new CustomEvent('dirty-changed',{detail:{dirty:this.hasDirty},bubbles:true,composed:true}));}
   private markDirty(value=true){this.dirty=value;this.saved=false;this.emitDirty();}
   private changed(){this.draft={...this.draft!};this.markDirty();}
@@ -379,7 +401,7 @@ export class FarhomeDeviceEditor extends LitElement{
     this.draft={...createEmptyConfig(blueprint),id:null,name:this.newName,identifier:this.newIdentifier,enabled:false};this.binding={device_id:this.controller.device_id,verified:false};this.selected='0:0';this.showAdvanced=false;this.selectorPending=false;this.preparing=true;this.markDirty();
   }
   private async fixMismatch(){
-    if(!this.envelope||!this.draft||this.saving||this.readonly||this.hasHelperDirty)return;
+    if(!this.envelope||!this.draft||this.loading||this.saving||this.readonly||this.hasHelperDirty)return;
     this.busy=true;this.error=undefined;
     try{
       const response=await this.api.save(structuredClone(this.draft),this.binding,this.envelope.revision,[],[],true);
@@ -389,7 +411,7 @@ export class FarhomeDeviceEditor extends LitElement{
   }
   async save(forNavigation=false):Promise<boolean>{
     if(this.creatingSelector||(forNavigation&&this.helperDirty)){this.error='helper_draft_pending';return false;}
-    if(this.saving||!this.draft||this.readonly||this.changingBlueprint)return false;
+    if(this.loading||this.saving||!this.draft||this.readonly||this.changingBlueprint)return false;
     if(!this.draft.identifier.trim()){this.error='blueprint_change_identifier';return false;}
     const inputs=this.renderRoot.querySelectorAll('input');for(const input of inputs)if(!input.reportValidity())return false;
     this.busy=true;this.error=undefined;
@@ -402,7 +424,7 @@ export class FarhomeDeviceEditor extends LitElement{
   }
   discard(){this.renderRoot.querySelector<FarhomeSelectorEditor>('farhome-selector-editor')?.discard();this.creatingSelector=false;this.helperDirty=false;if(this.envelope)this.adopt(this.envelope);else{this.draft=undefined;this.resetSetupForm();this.markDirty(false);}this.dispatchEvent(new CustomEvent('cancel',{bubbles:true,composed:true}));}
   private async toggle(manualConfirmation=false){
-    if(!this.envelope||this.hasDirty||this.saving)return;
+    if(!this.envelope||this.loading||this.hasDirty||this.saving)return;
     this.activationPending=false;this.busy=true;this.error=undefined;
     try{
       const value=await this.api.setEnabled(this.envelope.config_id,!this.draft!.enabled,this.envelope.revision,manualConfirmation);
@@ -500,21 +522,27 @@ export class FarhomeDeviceEditor extends LitElement{
           <div class="device-heading-copy">
             <div class="row">
               <h2>${this.controller.name}</h2>
-              ${this.draft?html`<span class="badge ${this.draft.enabled?'active':'inactive'}"><span class="badge-dot" aria-hidden="true"></span>${this.text(this.draft.enabled?'enabled':'disabled')}</span>`:nothing}
+              ${!this.loading&&this.draft?html`<span class="badge ${this.draft.enabled?'active':'inactive'}"><span class="badge-dot" aria-hidden="true"></span>${this.text(this.draft.enabled?'enabled':'disabled')}</span>`:nothing}
             </div>
             <p class="muted">${this.controller.manufacturer} ${this.controller.model}</p>
             <p class="status">${this.text(this.controller.management==='farhome'?'managed':this.controller.management==='external'?'external':'unknown')} · ${this.text(this.controller.compatibility==='verified'?'verified':'unverified')}</p>
           </div>
         </div>
-        ${!this.readonly&&this.envelope&&this.draft?html`<button ?disabled=${this.saving||this.hasDirty||this.changingBlueprint} @click=${()=>this.toggle()}>${this.text(this.draft.enabled?'disable':'enable')}</button>`:nothing}
+        ${!this.loading&&!this.readonly&&this.envelope&&this.draft?html`<button ?disabled=${this.saving||this.hasDirty||this.changingBlueprint} @click=${()=>this.toggle()}>${this.text(this.draft.enabled?'disable':'enable')}</button>`:nothing}
       </header>
-      ${this.blueprintHint()}
-      ${this.error?html`<div class="notice" role="alert">${this.text(this.error)}${!this.draft?html` <button @click=${()=>this.pickedConfig?this.load(this.pickedConfig):this.loadBlueprints()}>${this.text('retry')}</button>`:nothing}</div>`:nothing}
+      ${!this.loading?this.blueprintHint():nothing}
+      ${this.error?html`<div id="editor-error" class="notice" role="alert">${this.text(this.error)}${!this.draft&&this.controller.config_ids.length<2?html` <button type="button" @click=${()=>this.controller.config_ids.length?this.load(this.controller.config_ids[0]):this.loadBlueprints()}>${this.text('retry')}</button>`:nothing}</div>`:nothing}
       ${this.loading?html`<p role="status">${this.text('loading')}</p>`:nothing}
-      ${this.controller.config_ids.length>1?html`<label>${this.text('configuration')}<select .value=${this.pickedConfig} ?disabled=${this.hasDirty||this.saving} @change=${(e:Event)=>{this.pickedConfig=(e.target as HTMLSelectElement).value;if(this.pickedConfig)this.load(this.pickedConfig);}}><option value="">${this.text('choose_configuration')}</option>${this.controller.config_ids.map(id=>html`<option value=${id}>${id}</option>`)}</select></label>`:nothing}
+      ${this.controller.config_ids.length>1?html`<label>${this.text('configuration')}
+        <select .value=${live(this.pickedConfig)} ?disabled=${this.loading||this.hasDirty||this.saving}
+          aria-describedby=${this.error==='load_error'?'editor-error':nothing}
+          @change=${(e:Event)=>this.load((e.target as HTMLSelectElement).value)}>
+          <option value="" disabled selected>${this.text('choose_configuration')}</option>
+          ${this.controller.config_ids.map(id=>html`<option value=${id}>${id}</option>`)}
+        </select></label>`:nothing}
       ${this.readonly?html`<p class="notice">${this.text('external_notice')}</p><button ?disabled=${this.busy||this.loading} @click=${this.prepare}>${this.text('prepare')}</button>`:nothing}
       ${this.showsSetupForm?this.setupForm():nothing}
-      ${this.draft?html`
+      ${!this.loading&&this.draft?html`
         ${!blueprint?html`<p class="notice">${this.text('no_blueprint')}</p>`:html`
           ${this.draft.is_mismatch?html`<div class="notice stack"><p>${this.text('mismatch_notice')}</p>${!this.readonly&&this.envelope?html`<div><button type="button" ?disabled=${this.saving||this.hasHelperDirty} @click=${this.fixMismatch}>${this.text('fix_mismatch')}</button></div>`:nothing}</div>`:nothing}
           <div class="gesture-tabs" role="group" aria-label=${this.text('gestures')}>${blueprint.buttons.flatMap((button,b)=>button.actions.map((item,a)=>{const key=`${b}:${a}`;const configured=(this.draft?.buttons[b]?.actions[a]?.sequence.length||0)>0||this.quick.has(key)||this.selectors.has(key);return html`<button class=${configured?'configured':''} data-gesture=${key} aria-pressed=${key===this.selected} ?disabled=${this.busy} @click=${()=>{this.selected=key;this.showAdvanced=false;this.selectorPending=false;}}>${blueprint.buttons.length>1?`${this.text('button')} ${b+1} · `:''}${gestureTitle(this.hass.language,item.title)}</button>`;}))}</div>
