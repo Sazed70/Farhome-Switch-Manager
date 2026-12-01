@@ -129,3 +129,144 @@ class InventoryTests(unittest.TestCase):
         result = self.snapshot(configs={"2": command_config})
         self.assertEqual(result["unassociated_configs"], [])
         self.assertEqual(result["controllers"][0]["config_ids"], ["2"])
+
+    def test_matter_bilresa_auto_detects_and_suggests_installed_blueprint(self):
+        areas, _, _ = registry_fixture()
+        scroll_id = "bilresa-scroll"
+        dual_id = "bilresa-dual"
+        devices = [
+            {"id": scroll_id, "name": "BILRESA Ilario", "manufacturer": "IKEA of Sweden", "model": "BILRESA scroll wheel", "area_id": "room", "identifiers": [["matter", "deviceid_abc"]]},
+            {"id": dual_id, "name": "BILRESA Dual", "manufacturer": " IKEA OF SWEDEN ", "model": "BILRESA Dual Button", "area_id": "room", "identifiers": [("matter", "deviceid_def")]},
+            {"id": "matter-bulb", "name": "Letto", "manufacturer": "IKEA of Sweden", "model": "KAJPLATS", "area_id": "room", "identifiers": [["matter", "deviceid_bulb"]]},
+            {"id": "backup", "name": "Backup", "manufacturer": "Home Assistant", "model": "Backup", "area_id": None, "identifiers": [["backup", "backup"]]},
+        ]
+        entities = [
+            {"entity_id": "event.bilresa_1", "device_id": scroll_id},
+            {"entity_id": "event.bilresa_dual_1", "device_id": dual_id},
+            {"entity_id": "light.letto", "device_id": "matter-bulb"},
+            {"entity_id": "event.backup_auto", "device_id": "backup"},
+        ]
+        catalog = {
+            "matter-ikea-bilresa-scroll-wheel": SimpleNamespace(name="IKEA BILRESA Scroll Wheel", is_event_entity=True, identifier_key="device_id"),
+            "matter-ikea-bilresa-dual-button": SimpleNamespace(name="IKEA BILRESA Dual Button (E2489)", is_event_entity=True, identifier_key="device_id"),
+        }
+        result = build_inventory(areas, devices, entities, {}, {"controllers": {}, "bindings": {}}, [], blueprints=catalog)
+        by_id = {c["device_id"]: c for c in result["controllers"]}
+        self.assertEqual(set(by_id), {scroll_id, dual_id})
+        self.assertEqual(by_id[scroll_id]["blueprint_suggestion"], {
+            "id": "matter-ikea-bilresa-scroll-wheel",
+            "name": "IKEA BILRESA Scroll Wheel",
+            "identifier": scroll_id,
+            "reason": "model",
+        })
+        self.assertEqual(by_id[dual_id]["blueprint_suggestion"], {
+            "id": "matter-ikea-bilresa-dual-button",
+            "name": "IKEA BILRESA Dual Button (E2489)",
+            "identifier": dual_id,
+            "reason": "model",
+        })
+
+    def test_matter_suggestion_guards_missing_events_non_matter_and_incompatible_blueprints(self):
+        areas, _, _ = registry_fixture()
+        scroll_bp = SimpleNamespace(name="IKEA BILRESA Scroll Wheel", is_event_entity=True, identifier_key="device_id")
+        catalog = {"matter-ikea-bilresa-scroll-wheel": scroll_bp}
+        base_device = {"id": "d1", "name": "BILRESA", "manufacturer": "IKEA of Sweden", "model": "BILRESA scroll wheel", "area_id": "room", "identifiers": [["matter", "deviceid_1"]]}
+        manual = {"controllers": {"d1": {"manual": True}}, "bindings": {}}
+
+        # Matter device with no event.* entity is neither auto-detected nor suggested.
+        no_events = build_inventory(areas, [base_device], [{"entity_id": "sensor.bilresa_battery", "device_id": "d1"}], {}, {"controllers": {}, "bindings": {}}, [], blueprints=catalog)
+        self.assertEqual(no_events["controllers"], [])
+        no_events_manual = build_inventory(areas, [base_device], [], {}, manual, [], blueprints=catalog)
+        self.assertIsNone(no_events_manual["controllers"][0]["blueprint_suggestion"])
+
+        # Non-Matter device with identical manufacturer/model is rejected.
+        non_matter = {**base_device, "identifiers": [["zha", "00:11:22"]]}
+        entities = [{"entity_id": "event.bilresa_1", "device_id": "d1"}]
+        self.assertEqual(build_inventory(areas, [non_matter], entities, {}, {"controllers": {}, "bindings": {}}, [], blueprints=catalog)["controllers"], [])
+        self.assertIsNone(build_inventory(areas, [non_matter], entities, {}, manual, [], blueprints=catalog)["controllers"][0]["blueprint_suggestion"])
+
+        # Null/malformed device fields do not crash and return None.
+        for bad_device in (
+            {**base_device, "manufacturer": None},
+            {**base_device, "model": None},
+            {**base_device, "identifiers": None},
+            {**base_device, "identifiers": [("matter",)]},
+        ):
+            res = build_inventory(areas, [bad_device], entities, {}, manual, [], blueprints=catalog)
+            self.assertIsNone(res["controllers"][0]["blueprint_suggestion"])
+
+        # Incompatible blueprint metadata (wrong identifier_key or not event_entity) is rejected.
+        for bad_bp in (
+            SimpleNamespace(name="Wrong key", is_event_entity=True, identifier_key="entity_id"),
+            SimpleNamespace(name="Not event", is_event_entity=False, identifier_key="device_id"),
+        ):
+            res = build_inventory(areas, [base_device], entities, {}, manual, [], blueprints={"matter-ikea-bilresa-scroll-wheel": bad_bp})
+            self.assertIsNone(res["controllers"][0]["blueprint_suggestion"])
+
+    def test_event_entity_config_auto_associates_by_device_id_or_entity_id(self):
+        areas, _, _ = registry_fixture()
+        devices = [{"id": "dev1", "name": "BILRESA", "manufacturer": "IKEA of Sweden", "model": "BILRESA scroll wheel", "area_id": "room", "identifiers": [["matter", "deviceid_1"]]}]
+        entities = [{"entity_id": "event.bilresa_1", "device_id": "dev1"}]
+        configs = {
+            "10": {"id": "10", "name": "Matter scroll", "enabled": False, "identifier": "dev1", "blueprint": {"id": "matter-ikea-bilresa-scroll-wheel", "is_event_entity": True, "identifier_key": "device_id"}, "buttons": []},
+            "11": {"id": "11", "name": "Entity event", "enabled": False, "identifier": "event.bilresa_1", "blueprint": {"id": "generic-event", "is_event_entity": True, "identifier_key": "entity_id"}, "buttons": []},
+            "12": {"id": "12", "name": "Missing device", "enabled": False, "identifier": "missing-dev", "blueprint": {"id": "matter-ikea-bilresa-scroll-wheel", "is_event_entity": True, "identifier_key": "device_id"}, "buttons": []},
+            "13": {"id": "13", "name": "Malformed id", "enabled": False, "identifier": ["bad"], "blueprint": {"id": "matter-ikea-bilresa-scroll-wheel", "is_event_entity": True, "identifier_key": "device_id"}, "buttons": []},
+        }
+        result = build_inventory(areas, devices, entities, configs, {"controllers": {}, "bindings": {}}, [])
+        self.assertEqual(result["controllers"][0]["config_ids"], ["10", "11"])
+        self.assertEqual({item["config_id"]: item["reason"] for item in result["unassociated_configs"]}, {"12": "unresolved", "13": "unresolved"})
+
+    def test_zigbee2mqtt_bilresa_e2490_and_e2489_suggestions(self):
+        areas, devices, definitions = registry_fixture()
+        metadata = {"controllers": {}, "bindings": {}}
+        catalog = {
+            "zigbee2mqtt-ikea-e2490": SimpleNamespace(name="IKEA BILRESA Scroll Wheel (Zigbee2MQTT)", is_zigbee2mqtt=True, mqtt_topic_format="zigbee2mqtt/+"),
+            "zigbee2mqtt-ikea-e2489": SimpleNamespace(name="IKEA BILRESA", is_zigbee2mqtt=True, mqtt_topic_format="zigbee2mqtt/+/action"),
+        }
+
+        e2490 = deepcopy(definitions[0])
+        e2490["friendly_name"] = "bilresa"
+        e2490["definition"] = {"vendor": "IKEA", "model": "E2490", "exposes": [{"type": "enum", "property": "action", "values": ["on", "off", "brightness_move_to_level"]}]}
+        res = build_inventory(areas, devices, [], {}, metadata, [e2490], blueprints=catalog)
+        self.assertEqual(res["controllers"][0]["blueprint_suggestion"], {
+            "id": "zigbee2mqtt-ikea-e2490",
+            "name": "IKEA BILRESA Scroll Wheel (Zigbee2MQTT)",
+            "identifier": "z2m/bilresa",
+            "reason": "model",
+        })
+
+        e2490["definition"]["exposes"][0]["values"] = ["on", "off"]
+        self.assertIsNone(build_inventory(areas, devices, [], {}, metadata, [e2490], blueprints=catalog)["controllers"][0]["blueprint_suggestion"])
+
+        e2489 = deepcopy(definitions[0])
+        e2489["friendly_name"] = "bilresa_dual"
+        e2489["definition"] = {"vendor": "IKEA", "model": "E2489", "exposes": [{"type": "enum", "property": "action", "values": ["on", "off", "brightness_move_up", "brightness_move_down", "brightness_stop"]}]}
+        res = build_inventory(areas, devices, [], {}, metadata, [e2489], blueprints=catalog)
+        self.assertEqual(res["controllers"][0]["blueprint_suggestion"], {
+            "id": "zigbee2mqtt-ikea-e2489",
+            "name": "IKEA BILRESA",
+            "identifier": "z2m/bilresa_dual/action",
+            "reason": "model",
+        })
+
+    def test_bundled_bilresa_yaml_blueprints_match_inventory_rules(self):
+        from pathlib import Path
+
+        import yaml
+
+        from custom_components.switch_manager.farhome.inventory import (
+            EVENT_BLUEPRINTS,
+            MATTER_BLUEPRINTS,
+        )
+
+        blueprints_dir = Path(__file__).resolve().parent.parent / "custom_components" / "switch_manager" / "blueprints"
+        for key in MATTER_BLUEPRINTS.values():
+            raw = yaml.safe_load((blueprints_dir / f"{key}.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(raw.get("event_type"), "event_entity")
+            self.assertEqual(raw.get("identifier_key"), "device_id")
+        for model in ("E2489", "E2490"):
+            key, _, _, topic_format = EVENT_BLUEPRINTS[model]
+            raw = yaml.safe_load((blueprints_dir / f"{key}.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(raw.get("event_type"), "mqtt")
+            self.assertEqual(raw.get("mqtt_topic_format"), topic_format)

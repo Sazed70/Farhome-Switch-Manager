@@ -15,18 +15,36 @@ from .zigbee2mqtt import action_values, async_definitions, has_actions, resolve_
 CLICK_GESTURES = {"single", "double", "hold"}
 # Known matches only. Identical action names on an unknown model are not enough.
 EVENT_BLUEPRINTS = {
-    "TS0041": ("zigbee2mqtt-tuya-1-gang-remote", "gestures", CLICK_GESTURES),
+    "TS0041": ("zigbee2mqtt-tuya-1-gang-remote", "gestures", CLICK_GESTURES, "zigbee2mqtt/+/action"),
     "TS0042": ("zigbee2mqtt-tuya-2-buttons-remote", "model", {
         f"{button}_{gesture}" for button in (1, 2) for gesture in CLICK_GESTURES
-    }),
-    "ZG-101ZL": ("zigbee2mqtt-tuya-1-gang-remote", "gestures", CLICK_GESTURES),
-    "SH-SC07": ("zigbee2mqtt-tuya-round-button-switch", "gestures", CLICK_GESTURES),
-    "ZBMINIR2": ("zigbee2mqtt-sonoff-mini", "model", {"toggle"}),
+    }, "zigbee2mqtt/+/action"),
+    "ZG-101ZL": ("zigbee2mqtt-tuya-1-gang-remote", "gestures", CLICK_GESTURES, "zigbee2mqtt/+/action"),
+    "SH-SC07": ("zigbee2mqtt-tuya-round-button-switch", "gestures", CLICK_GESTURES, "zigbee2mqtt/+/action"),
+    "ZBMINIR2": ("zigbee2mqtt-sonoff-mini", "model", {"toggle"}, "zigbee2mqtt/+/action"),
+    "E2489": ("zigbee2mqtt-ikea-e2489", "model", {
+        "on", "off", "brightness_move_up", "brightness_move_down", "brightness_stop",
+    }, "zigbee2mqtt/+/action"),
+    "E2490": ("zigbee2mqtt-ikea-e2490", "model", {
+        "on", "off", "brightness_move_to_level",
+    }, "zigbee2mqtt/+"),
+}
+
+MATTER_BLUEPRINTS = {
+    ("ikea of sweden", "bilresa scroll wheel"): "matter-ikea-bilresa-scroll-wheel",
+    ("ikea of sweden", "bilresa dual button"): "matter-ikea-bilresa-dual-button",
 }
 
 
 def _device_topic(item):
     return f"{item['base_topic']}/{item['friendly_name']}"
+
+
+def _is_matter_device(device):
+    return any(
+        isinstance(pair, (list, tuple)) and len(pair) >= 2 and pair[0] == "matter"
+        for pair in (device.get("identifiers") or [])
+    )
 
 
 def _catalog_profile(blueprints, key, topic_format, device_topic, mode=None):
@@ -43,7 +61,36 @@ def _catalog_profile(blueprints, key, topic_format, device_topic, mode=None):
     return profile
 
 
-def _blueprint_suggestion(items, blueprints, shared_topics):
+def _matter_profile(blueprints, key, device_id):
+    blueprint = blueprints.get(key)
+    if (
+        not blueprint
+        or not getattr(blueprint, "is_event_entity", False)
+        or getattr(blueprint, "identifier_key", None) != "device_id"
+    ):
+        return None
+    profile = {"id": key, "name": blueprint.name, "reason": "model"}
+    if isinstance(device_id, str) and device_id.strip() and len(device_id) <= 1024:
+        profile["identifier"] = device_id
+    return profile
+
+
+def _matter_blueprint_suggestion(device, has_event_entity, blueprints):
+    if not has_event_entity or not _is_matter_device(device):
+        return None
+    manufacturer = device.get("manufacturer")
+    model = device.get("model")
+    if not isinstance(manufacturer, str) or not isinstance(model, str):
+        return None
+    key = MATTER_BLUEPRINTS.get((manufacturer.strip().casefold(), model.strip().casefold()))
+    if not key:
+        return None
+    return _matter_profile(blueprints, key, device.get("id"))
+
+
+def _blueprint_suggestion(device, items, has_event_entity, blueprints, shared_topics):
+    if not items:
+        return _matter_blueprint_suggestion(device, has_event_entity, blueprints)
     if len(items) != 1:
         return None
     item = items[0]
@@ -85,26 +132,37 @@ def _blueprint_suggestion(items, blueprints, shared_topics):
     match = EVENT_BLUEPRINTS.get(model)
     if not match:
         return None
-    key, reason, required = match
+    key, reason, required, topic_format = match
     if not required <= actions:
         return None
     if model == "ZG-101ZL" and mode != "event":
         if not mode_unknown:
             return None
-        profile = _catalog_profile(blueprints, key, event_topic, topic, "event")
+        profile = _catalog_profile(blueprints, key, topic_format, topic, "event")
         return {**profile, "reason": "mode_unknown"} if profile else None
-    profile = _catalog_profile(blueprints, key, event_topic, topic)
+    profile = _catalog_profile(blueprints, key, topic_format, topic)
     return {**profile, "reason": reason} if profile else None
 
 
 def _definitions_for(device, definitions):
-    identifiers = {(domain, value.lower()) for domain, value in device.get("identifiers", []) if isinstance(value, str)}
+    identifiers = {
+        (pair[0], pair[1].lower())
+        for pair in (device.get("identifiers") or [])
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2 and isinstance(pair[1], str)
+    }
     return [item for item in definitions if ("mqtt", f"zigbee2mqtt_{item['ieee_address']}") in identifiers]
 
 
 def build_inventory(areas, devices, entities, configs, metadata, definitions, *, blueprints=None):
     devices_by_id = {device["id"]: device for device in devices}
     entity_devices = {entity["entity_id"]: entity.get("device_id") for entity in entities}
+    event_devices = {
+        entity.get("device_id")
+        for entity in entities
+        if isinstance(entity.get("entity_id"), str)
+        and entity["entity_id"].startswith("event.")
+        and entity.get("device_id")
+    }
     matches = {device["id"]: _definitions_for(device, definitions) for device in devices}
     definition_topics = Counter(_device_topic(item) for item in definitions)
     matched_topics = Counter(_device_topic(item) for items in matches.values() for item in items)
@@ -126,8 +184,11 @@ def build_inventory(areas, devices, entities, configs, metadata, definitions, *,
             blueprint = config.get("blueprint") if isinstance(config.get("blueprint"), dict) else {}
             identifier = config.get("identifier")
             if blueprint.get("is_event_entity"):
-                candidate = entity_devices.get(identifier)
-                candidates = [candidate] if candidate in devices_by_id else []
+                if blueprint.get("identifier_key") == "device_id":
+                    candidates = [identifier] if isinstance(identifier, str) and identifier in devices_by_id else []
+                else:
+                    candidate = entity_devices.get(identifier) if isinstance(identifier, str) else None
+                    candidates = [candidate] if candidate in devices_by_id else []
             elif blueprint.get("is_zigbee2mqtt"):
                 topic_format = blueprint.get("mqtt_topic_format") or ""
                 suffix = topic_format.partition("/+")[2] if "/+" in topic_format else "/action"
@@ -141,7 +202,9 @@ def build_inventory(areas, devices, entities, configs, metadata, definitions, *,
         device_id = device["id"]
         meta = metadata.get("controllers", {}).get(device_id, {})
         items = matches[device_id]
-        if not bound[device_id] and not meta and not any(has_actions(item.get("definition")) for item in items):
+        has_event_entity = device_id in event_devices
+        has_matter_events = has_event_entity and _is_matter_device(device)
+        if not bound[device_id] and not meta and not has_matter_events and not any(has_actions(item.get("definition")) for item in items):
             continue
         definition = items[0].get("definition") if len(items) == 1 else None
         blueprint = None
@@ -156,7 +219,7 @@ def build_inventory(areas, devices, entities, configs, metadata, definitions, *,
             "config_ids": sorted(bound[device_id]),
             "management": "external" if meta.get("management") == "external" else ("farhome" if bound[device_id] else "unknown"),
             "compatibility": "verified" if verified else "unverified",
-            "blueprint_suggestion": _blueprint_suggestion(items, blueprints or {}, shared_topics),
+            "blueprint_suggestion": _blueprint_suggestion(device, items, has_event_entity, blueprints or {}, shared_topics),
             "external_automations": deepcopy(meta.get("external_automations", [])),
             "image": resolve_image(definition, blueprint, items[0].get("icon") if len(items) == 1 else None),
         })
