@@ -139,10 +139,9 @@ dipendenze note, stato parziale, nomi lunghi/HTML e navigazione mobile. Il motor
 Script HA viene provato con servizi simulati: nessun carico reale è comandato.
 
 Il controllo npm ha portato picomatch alla versione corretta e aggiornato il plugin
-Terser a 1.0.2. Restano due segnalazioni low, la dipendenza di build deepmerge 4.3.1
-e il suo chiamante node-resolve: [advisory GHSA-gcqx-w48m-w2h4](https://github.com/advisories/GHSA-gcqx-w48m-w2h4).
-L’advisory non riporta una versione corretta; il downgrade forzato del resolver
-proposto da npm non viene applicato. Non sono librerie incluse nel pannello runtime.
+Terser a 1.0.2. L’advisory [GHSA-gcqx-w48m-w2h4](https://github.com/advisories/GHSA-gcqx-w48m-w2h4)
+su `deepmerge` 4.3.1 (dipendenza di build, non inclusa nel pannello runtime) è stato
+ritirato il 16 novembre 2026.
 
 ## Limiti di consistenza e compatibilità
 
@@ -219,8 +218,10 @@ gesti ha un identificatore distinto.
 
 Home Assistant ha segnalato che l’accesso a `device_registry.devices.values()`
 usato per l’inventario è deprecato, con rimozione annunciata per Core `2027.9.0`.
-Il commit `0469742` itera direttamente il registro. Un test con Home Assistant
-Core `2026.11.0` verifica che l’inventario si carichi senza quell’avviso. La prova
+Il commit `0469742` itera direttamente il registro; `hacs.json` allinea quindi il
+requisito minimo a Home Assistant `2026.9.0`. Il test con Home Assistant Core
+`2026.11.0` registra un dispositivo reale nel `DeviceRegistry` e verifica che
+`async_snapshot` lo esponga in `available_devices` senza quell’avviso. La prova
 su VM 103 riguarda la revisione `95c1189`.
 
 La verifica HACS mantiene i controlli dell’integrazione. Il workflow esclude

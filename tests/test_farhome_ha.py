@@ -3,10 +3,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from homeassistant.config_entries import ConfigEntries
+from homeassistant.config_entries import ConfigEntries, ConfigEntry
 from homeassistant.core import Context, CoreState, Event, HomeAssistant, State
 from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers import area_registry as ar
@@ -53,12 +53,42 @@ class HomeAssistantBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 dr.async_setup(hass)
                 for registry in (ar, dr, er):
                     await registry.async_load(hass, load_empty=True)
+                entry = ConfigEntry(
+                    version=1,
+                    minor_version=1,
+                    domain="mqtt",
+                    title="MQTT",
+                    data={},
+                    options={},
+                    source="user",
+                    unique_id=None,
+                    discovery_keys=MappingProxyType({}),
+                    subentries_data=None,
+                )
+                with patch.object(hass.config_entries, "async_get_entry", return_value=entry):
+                    device = dr.async_get(hass).async_get_or_create(
+                        config_entry_id=entry.entry_id,
+                        identifiers={("mqtt", "desk_button")},
+                        manufacturer="IKEA",
+                        model="BILRESA",
+                        name="Desk button",
+                    )
                 with (
                     patch('custom_components.switch_manager.farhome.inventory.async_definitions', AsyncMock(return_value=([], []))),
                     self.assertNoLogs('homeassistant.helpers.frame', level='WARNING'),
                 ):
                     snapshot = await async_snapshot(hass)
-                self.assertEqual(snapshot['available_devices'], [])
+                self.assertEqual(
+                    snapshot['available_devices'],
+                    [{
+                        "id": device.id,
+                        "name": "Desk button",
+                        "name_by_user": None,
+                        "manufacturer": "IKEA",
+                        "model": "BILRESA",
+                        "area_id": None,
+                    }],
+                )
             finally:
                 await hass.async_stop(force=True)
 
