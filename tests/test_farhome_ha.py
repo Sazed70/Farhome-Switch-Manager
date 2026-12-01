@@ -6,8 +6,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from homeassistant.config_entries import ConfigEntries
 from homeassistant.core import Context, CoreState, Event, HomeAssistant, State
 from homeassistant.exceptions import Unauthorized
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util.file import WriteError
 
 from custom_components.switch_manager import (
@@ -27,6 +31,7 @@ from custom_components.switch_manager.farhome.config_service import (
     async_save_config,
     async_set_enabled,
 )
+from custom_components.switch_manager.farhome.inventory import async_snapshot
 from custom_components.switch_manager.farhome.selector import build_selector_action
 from custom_components.switch_manager.farhome.store import FarhomeStore
 from custom_components.switch_manager.farhome.types import config_snapshot, revision
@@ -38,6 +43,25 @@ from custom_components.switch_manager.models import Blueprint, format_event_enti
 
 
 class HomeAssistantBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inventory_reads_device_registry_without_deprecation(self):
+        with tempfile.TemporaryDirectory() as path:
+            hass = HomeAssistant(path)
+            hass.data[DOMAIN] = {"farhome": FarhomeStore(hass), CONF_MANAGED_SWITCHES: {}}
+            try:
+                hass.config_entries = ConfigEntries(hass, {})
+                await hass.config_entries.async_initialize()
+                dr.async_setup(hass)
+                for registry in (ar, dr, er):
+                    await registry.async_load(hass, load_empty=True)
+                with (
+                    patch('custom_components.switch_manager.farhome.inventory.async_definitions', AsyncMock(return_value=([], []))),
+                    self.assertNoLogs('homeassistant.helpers.frame', level='WARNING'),
+                ):
+                    snapshot = await async_snapshot(hass)
+                self.assertEqual(snapshot['available_devices'], [])
+            finally:
+                await hass.async_stop(force=True)
+
     async def test_metadata_write_error_keeps_durable_revision(self):
         with tempfile.TemporaryDirectory() as path:
             hass = HomeAssistant(path)

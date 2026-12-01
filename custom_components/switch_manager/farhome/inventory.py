@@ -230,7 +230,7 @@ def build_inventory(areas, devices, entities, configs, metadata, definitions, *,
 
 async def async_snapshot(hass):
     areas = [{"id": area.id, "name": area.name} for area in ar.async_get(hass).async_list_areas()]
-    devices = [{"id": device.id, "name": device.name, "name_by_user": device.name_by_user, "manufacturer": device.manufacturer, "model": device.model, "area_id": device.area_id, "identifiers": sorted(device.identifiers)} for device in dr.async_get(hass).devices.values()]
+    devices = [{"id": device.id, "name": device.name, "name_by_user": device.name_by_user, "manufacturer": device.manufacturer, "model": device.model, "area_id": device.area_id, "identifiers": sorted(device.identifiers)} for device in dr.async_get(hass).devices]
     entity_registry = er.async_get(hass)
     entities = [{"entity_id": entity.entity_id, "device_id": entity.device_id} for entity in entity_registry.entities.values()]
     store = hass.data[DOMAIN]["farhome"]
