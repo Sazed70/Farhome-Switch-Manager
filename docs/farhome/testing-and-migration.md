@@ -213,8 +213,9 @@ osservati sulla luce appena selezionata, a circa 473 ms di distanza. Una rotazio
 a sinistra ha ridotto la luminosità della stessa luce da 255 a 230 e una rotazione
 a destra l’ha riportata a 255. Durante due cicli sullo stesso dispositivo, il
 doppio click ha acceso le due luci osservate dell’area e la pressione prolungata
-le ha spente. La terza luce del selettore, assegnata a un’altra area in Home
-Assistant, è rimasta accesa. Il selettore ha mantenuto la stessa luce attiva.
+le ha spente. ColorIK, la luce attiva nel selettore, è rimasta accesa perché
+appartiene a un’altra area. La luce chiamata Letto nell’area comandata dai due
+gesti ha un identificatore distinto.
 
 Home Assistant ha segnalato che l’accesso a `device_registry.devices.values()`
 usato per l’inventario è deprecato, con rimozione annunciata per Core `2027.9.0`.
