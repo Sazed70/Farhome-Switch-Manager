@@ -4,14 +4,13 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 
-from homeassistant.helpers.storage import Store
-
+from ..store import ConfirmedStore
 from .types import revision
 
 
 class FarhomeStore:
     def __init__(self, hass, *, storage=None):
-        self.storage = storage if storage is not None else Store(hass, 1, "switch_manager.farhome")
+        self.storage = storage if storage is not None else ConfirmedStore(hass, 1, "switch_manager.farhome", atomic_writes=True)
         self.lock = asyncio.Lock()
         self.config_lock = asyncio.Lock()
         self._data = {"version": 1, "controllers": {}, "bindings": {}}

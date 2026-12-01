@@ -5,10 +5,22 @@ import json
 from copy import deepcopy
 
 import attr
+from homeassistant.core import CoreState
 from homeassistant.helpers.storage import Store
 
 STORAGE_VERSION = 1
 STORAGE_ID = "switch_manager"
+
+
+class ConfirmedStore(Store):
+    """Confirm writes that Home Assistant's Store may only log or defer."""
+
+    async def async_save(self, data):
+        if self.hass.state is CoreState.stopping:
+            raise OSError("Cannot persist Switch Manager data while Home Assistant is stopping")
+        await super().async_save(data)
+        if await self.async_load() != data:
+            raise OSError("Switch Manager storage did not persist the requested data")
 
 
 @attr.s
@@ -26,28 +38,19 @@ class SwitchManagerStoreData:
 class SwitchManagerStore:
     
     def __init__(self, hass):
-        self.store = Store(hass, STORAGE_VERSION, STORAGE_ID)
+        self.store = ConfirmedStore(hass, STORAGE_VERSION, STORAGE_ID, atomic_writes=True)
         
         self.data = None
-        self.dirty = False
-
-    async def save(self):
-        await self.store.async_save(attr.asdict(self.data))
 
     async def load(self):
         stored = await self.store.async_load()
         if stored:
             self.data = SwitchManagerStoreData.from_dict(stored)
             
-        # We assume either the stored data was deleteed or is a new install
         if self.data is None:
-            self.data = SwitchManagerStoreData()
-            await self.save()
-        self.dirty = False
-
-    async def updated(self):
-        self.dirty = True
-        await self.save()
+            candidate = SwitchManagerStoreData()
+            await self.store.async_save(candidate.asdict())
+            self.data = candidate
 
     async def get_managed_switches(self):
         return self.data.managed_switches
@@ -56,8 +59,10 @@ class SwitchManagerStore:
         return self.data.version == str(version)
 
     async def update_version(self, version):
-        self.data.version = str(version)
-        await self.updated()
+        candidate = self.plain_data()
+        candidate['version'] = str(version)
+        await self.store.async_save(candidate)
+        self.data = SwitchManagerStoreData.from_dict(candidate)
 
     def asdict(self):
         return self.data.asdict()
@@ -82,7 +87,10 @@ class SwitchManagerStore:
         """Persist before replacing the in-memory store; callers serialize writes."""
         candidate = self.plain_data()
         fields = ('name', 'enabled', 'blueprint', 'identifier', 'variables', 'rotate', 'buttons')
-        candidate['managed_switches'][str(config_id)] = {key: deepcopy(config[key]) for key in fields}
+        saved = {key: deepcopy(config[key]) for key in fields}
+        if 'gesture_signatures' in config:
+            saved['gesture_signatures'] = deepcopy(config['gesture_signatures'])
+        candidate['managed_switches'][str(config_id)] = saved
         await self.store.async_save(candidate)
         self.data = SwitchManagerStoreData.from_dict(candidate)
 
@@ -91,4 +99,3 @@ class SwitchManagerStore:
         candidate['managed_switches'].pop(str(config_id), None)
         await self.store.async_save(candidate)
         self.data = SwitchManagerStoreData.from_dict(candidate)
-        

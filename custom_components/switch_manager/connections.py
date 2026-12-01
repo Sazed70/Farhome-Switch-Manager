@@ -7,6 +7,7 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.components.websocket_api import event_message
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.script import Script
@@ -67,7 +68,10 @@ async def async_setup_connections( hass ):
         def send( data ):
             connection.send_message(event_message(msg["id"], data))
 
-        discovery_listener = await blueprint.start_discovery(send, msg.get('base_topics'))
+        try:
+            discovery_listener = await blueprint.start_discovery(send, msg.get('base_topics'))
+        except HomeAssistantError:
+            discovery_listener = None
         if not discovery_listener:
             connection.send_error(msg["id"], "discovery_unavailable", "Unable to start blueprint auto discovery")
             return
@@ -225,7 +229,7 @@ async def async_setup_connections( hass ):
             msg['skip_config_id'] = ''
         data = [
             s for s in hass.data[DOMAIN][CONF_MANAGED_SWITCHES].values()
-            if s.valid_blueprint and s.blueprint.id == msg['blueprint_id'] and s.id != msg['skip_config_id']
+            if s.valid_blueprint and not s.is_mismatch and s.blueprint.id == msg['blueprint_id'] and s.id != msg['skip_config_id']
         ]
 
         connection.send_result( msg['id'], {

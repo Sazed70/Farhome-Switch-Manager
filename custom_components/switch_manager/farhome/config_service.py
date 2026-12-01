@@ -15,6 +15,7 @@ from homeassistant.helpers.script import (
 from ..const import CONF_BLUEPRINTS, CONF_MANAGED_SWITCHES, CONF_STORE, DOMAIN, LOGGER
 from ..models import (
     ManagedSwitchConfig,
+    gesture_signatures,
     reconcile_buttons_with_blueprint,
     uses_zigbee2mqtt_action_topic,
 )
@@ -34,19 +35,11 @@ def _objects(hass):
 
 
 def _read(hass, config_id):
-    metadata, store, configs = _objects(hass)
+    metadata, _, configs = _objects(hass)
     current = configs.get(str(config_id))
     if current is None:
         raise FarhomeError('not_found')
     snapshot = config_snapshot(current)
-    # Preserve opaque wrapper fields from storage while reflecting runtime changes
-    # (e.g. variables changed by switch_manager.set_variables) in the revision.
-    stored = store.plain_config(config_id) if hasattr(store, 'plain_config') else store.plain_data()['managed_switches'].get(str(config_id), {})
-    for button_index, button in enumerate(snapshot['buttons']):
-        old_buttons = stored.get('buttons', [])
-        for action_index, action in enumerate(button['actions']):
-            if button_index < len(old_buttons) and action_index < len(old_buttons[button_index].get('actions', [])):
-                button['actions'][action_index] = {**deepcopy(old_buttons[button_index]['actions'][action_index]), **action}
     all_metadata = metadata.snapshot()
     binding = all_metadata['bindings'].get(str(config_id))
     controller = all_metadata['controllers'].get((binding or {}).get('device_id'), {})
@@ -97,6 +90,17 @@ async def _validate(hass, config, *, fix_mismatch=False):
     if type(data['rotate']) is not int or not 0 <= data['rotate'] <= 3:
         raise FarhomeError('validation_error', 'Rotazione non valida.')
     if fix_mismatch:
+        old_buttons = data.get('buttons')
+        if not isinstance(old_buttons, list) or any(
+            not isinstance(button, dict) or not isinstance(button.get('actions'), list)
+            or any(not isinstance(action, dict) for action in button['actions'])
+            for button in old_buttons
+        ):
+            raise FarhomeError('validation_error', 'Configurazione dei gesti non valida.')
+        for index, button in enumerate(old_buttons):
+            kept = len(blueprint.buttons[index].actions) if index < len(blueprint.buttons) else 0
+            if any(action.get('sequence') for action in button['actions'][kept:]):
+                raise FarhomeError('validation_error', 'Il riallineamento eliminerebbe gesti salvati. Ripristina il blueprint precedente per verificarli.')
         data['buttons'] = reconcile_buttons_with_blueprint(blueprint, data.get('buttons'))
     buttons = data.get('buttons')
     if not isinstance(buttons, list) or len(buttons) != len(blueprint.buttons):
@@ -122,6 +126,7 @@ async def _validate(hass, config, *, fix_mismatch=False):
         raise
     except Exception as err:
         raise FarhomeError('validation_error', 'Una sequenza non supera la validazione Home Assistant.') from err
+    data['gesture_signatures'] = gesture_signatures(blueprint)
     return data, blueprint
 
 
@@ -176,32 +181,27 @@ async def _persist(hass, config_id, data, patch, *, delete=False):
         raise FarhomeError('persistence_failed', 'Salvataggio non riuscito. La configurazione in esecuzione è invariata.') from err
 
 
-async def _replace_runtime(hass, config_id, data, blueprint):
-    _, store, configs = _objects(hass)
+async def _save_and_replace_runtime(hass, config_id, data, blueprint, patch):
+    _, _, configs = _objects(hass)
     old = configs.get(str(config_id))
-    candidate = None
+    candidate = ManagedSwitchConfig(hass, blueprint, str(config_id), {**data, 'enabled': False})
     try:
-        candidate = ManagedSwitchConfig(hass, blueprint, str(config_id), data)
-        if old is not None:
-            old.stop()
-        configs[str(config_id)] = candidate
-        await candidate.start()
-        if old is not None:
-            old.unload()
-    except Exception as err:
-        # A persisted configuration which cannot start must remain explicitly disabled.
-        if candidate is not None:
-            candidate.setEnabled(False)
-            candidate.unload()
-        if old is not None:
-            old.setEnabled(False)
-            old.unload()
-        disabled = {**data, 'enabled': False}
         try:
-            await store.async_write_config(config_id, disabled)
-        except Exception:  # noqa: BLE001
-            LOGGER.exception("Failed to persist disabled state for switch %s", config_id)
-        raise FarhomeError('partial_write', 'Configurazione salvata, ma non avviata. È necessario ricaricare e verificarla.') from err
+            await candidate.start(prepare=data['enabled'])
+        except Exception as err:
+            LOGGER.exception("Cannot prepare the listener for switch %s", config_id)
+            raise FarhomeError('activation_failed', 'Impossibile avviare il listener del controller.') from err
+        await _persist(hass, config_id, data, patch)
+    except BaseException:
+        candidate.unload()
+        raise
+
+    if old is not None:
+        old.setEnabled(False)
+    candidate.setEnabled(data['enabled'])
+    configs[str(config_id)] = candidate
+    if old is not None:
+        old.unload()
 
 
 async def _save_locked(hass, config, binding, expected_revision, *, fix_mismatch=False, quick_actions=None, selector_actions=None):
@@ -232,6 +232,8 @@ async def _save_locked(hass, config, binding, expected_revision, *, fix_mismatch
     data['id'] = config_id
     patch = _binding_patch(hass, config_id, binding)
     old = configs.get(config_id)
+    if old and old.is_mismatch and blueprint.id == old.blueprint.id and not fix_mismatch:
+        raise FarhomeError('validation_error', 'Verifica il riallineamento dei gesti prima di salvare.')
     old_binding = metadata.snapshot()['bindings'].get(config_id)
     source_change = old is not None and (
         data['identifier'] != old.identifier or blueprint.id != getattr(old.blueprint, 'id', old.blueprint)
@@ -240,9 +242,8 @@ async def _save_locked(hass, config, binding, expected_revision, *, fix_mismatch
     helper_change = binding is not None and binding.get('selector_helper') != (old_binding or {}).get('selector_helper')
     if source_change and (effective_binding := binding if binding is not None else old_binding):
         patch = {'bindings': {config_id: {**effective_binding, 'verified': False, 'conflicts_checked': False}}}
-    data['enabled'] = bool(old and old.enabled and not source_change and not helper_change)
-    await _persist(hass, config_id, data, patch)
-    await _replace_runtime(hass, config_id, data, blueprint)
+    data['enabled'] = bool(old and old.enabled and not old.is_mismatch and not source_change and not helper_change)
+    await _save_and_replace_runtime(hass, config_id, data, blueprint, patch)
     return _read(hass, config_id)
 
 
@@ -322,6 +323,8 @@ async def async_set_enabled(hass, config_id, enabled, expected_revision, conflic
             configs[str(config_id)].setEnabled(False)
             await configs[str(config_id)].start()
             return _read(hass, config_id)
+        if current['config']['is_mismatch']:
+            raise FarhomeError('activation_blocked', 'Verifica il riallineamento dei gesti prima di attivare.')
         data, blueprint = await _validate(hass, current['config'])
         binding = current['metadata'] or {}
         device_id = binding.get('device_id')
@@ -349,8 +352,7 @@ async def async_set_enabled(hass, config_id, enabled, expected_revision, conflic
         patch = {'bindings': {str(config_id): {**binding, 'verified': True, 'conflicts_checked': True}},
                  'controllers': {device_id: {**controller, 'management': 'unknown'}}}
         data['enabled'] = True
-        await _persist(hass, str(config_id), data, patch)
-        await _replace_runtime(hass, str(config_id), data, blueprint)
+        await _save_and_replace_runtime(hass, str(config_id), data, blueprint, patch)
         return _read(hass, config_id)
 
 

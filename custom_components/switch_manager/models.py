@@ -27,6 +27,7 @@ from .const import (
     LOOP_MAX_SECONDS,
     ZIGBEE2MQTT_DEFAULT_BASE_TOPIC,
 )
+from .farhome.types import revision
 from .helpers import format_mqtt_message, get_val_from_str
 
 
@@ -232,11 +233,6 @@ async def async_discover_zigbee2mqtt_instances( hass: HomeAssistant, timeout: fl
     try:
         listeners.append( await mqtt_subscribe(hass, f"+{suffix}", _handle) )
         listeners.append( await mqtt_subscribe(hass, f"+/+{suffix}", _handle) )
-    except HomeAssistantError:
-        LOGGER.error("Unable to look up Zigbee2MQTT instances as MQTT is not loaded")
-        return []
-
-    try:
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
@@ -248,6 +244,9 @@ async def async_discover_zigbee2mqtt_instances( hass: HomeAssistant, timeout: fl
                 await asyncio.wait_for(activity.wait(), wait_for)
             except TimeoutError:
                 break
+    except HomeAssistantError:
+        LOGGER.error("Unable to look up Zigbee2MQTT instances as MQTT is not loaded")
+        return []
     finally:
         for listener in listeners:
             listener()
@@ -357,8 +356,10 @@ async def create_event_listeners( hass: HomeAssistant, blueprint, mqtt_topic, _c
                 ) )
             if blueprint.mqtt_sub_topics:
                 listeners.append( await mqtt_subscribe(hass, f"{mqtt_topic}/#", _handleMQTT) )
-        except HomeAssistantError:
-            LOGGER.error("Unable to handle switch as MQTT is not loaded")
+        except BaseException:
+            for unsubscribe in listeners:
+                unsubscribe()
+            raise
     else:
         listeners.append( hass.bus.async_listen(blueprint.event_type, _handleEvent) )
     return listeners
@@ -455,10 +456,14 @@ class Blueprint:
                         return
             return _processIncoming
 
-        for subscribe_topic, topic_matcher in subscriptions:
-            listeners.extend( await create_event_listeners(
-                self._hass, self, subscribe_topic, _make_processor(topic_matcher)
-            ) )
+        try:
+            for subscribe_topic, topic_matcher in subscriptions:
+                listeners.extend( await create_event_listeners(
+                    self._hass, self, subscribe_topic, _make_processor(topic_matcher)
+                ) )
+        except BaseException:
+            remove_listener()
+            raise
         return remove_listener
 
     def from_dict(cls, data):
@@ -746,12 +751,6 @@ class ManagedSwitchConfigButton:
             if action.active:
                 self.active = True
 
-    def setInactive( self ):
-        self.active = False
-        for action in self.actions:
-            action.active = False
-            action.script = None
-
     def release( self, action_index: int ):
         """An event for `action_index` fired: end loops that this action releases."""
         for action in self.actions:
@@ -769,18 +768,53 @@ class ManagedSwitchConfigButton:
     def asdict(self):
         return self.as_dict()
 
-def blueprint_only_grew( blueprint, buttons_config ) -> bool:
-    """Did the blueprint only gain buttons/actions compared to what is configured?
+def gesture_signatures(blueprint):
+    """Identify gestures by their event source, conditions and release semantics."""
+    source = [
+        blueprint.event_type, blueprint.identifier_key, blueprint.mqtt_topic_format,
+        blueprint.mqtt_sub_topics, blueprint.as_dict()['conditions'],
+    ]
+    signatures = []
+    for button in blueprint.buttons:
+        rules = [action.as_dict() for action in button.actions]
+        for rule in rules:
+            rule.pop('release_index')
+        conditions = button.as_dict()['conditions']
+        signatures.append([
+            revision([source, conditions, rule, rules[action.release_index] if action.release_index is not None else None])
+            for action, rule in zip(button.actions, rules, strict=True)
+        ])
+    return signatures
 
-    Everything already configured then still sits at the same position, so filling in
-    the new buttons and actions can never move a sequence onto a different action.
-    """
-    if len(buttons_config) > len(blueprint.buttons):
-        return False
-    return all(
-        len(button.get('actions') or []) <= len(blueprint.buttons[index].actions)
-        for index, button in enumerate(buttons_config)
-    )
+
+def _gesture_positions(signatures):
+    positions = {}
+    for button, actions in enumerate(signatures):
+        for action, signature in enumerate(actions):
+            positions.setdefault(signature, []).append((button, action))
+    return positions
+
+
+def remap_gestures(blueprint, buttons_config, before, after):
+    """Return a new layout only when every configured gesture survives uniquely."""
+    if not isinstance(before, list) or len(before) != len(buttons_config) or any(
+        not isinstance(signatures, list)
+        or len(signatures) != len(button['actions'])
+        or any(not isinstance(signature, str) for signature in signatures)
+        for signatures, button in zip(before, buttons_config, strict=True)
+    ):
+        return None
+    previous, current = _gesture_positions(before), _gesture_positions(after)
+    remapped = reconcile_buttons_with_blueprint(blueprint, [])
+    for signature, positions in previous.items():
+        destinations = current.get(signature, [])
+        if len(positions) == len(destinations) == 1:
+            old_button, old_action = positions[0]
+            new_button, new_action = destinations[0]
+            remapped[new_button]['actions'][new_action] = buttons_config[old_button]['actions'][old_action]
+        elif any(buttons_config[button]['actions'][action].get('sequence') for button, action in positions):
+            return None
+    return remapped
 
 def reconcile_buttons_with_blueprint( blueprint, buttons_config ) -> list:
     """Reshape a switch config so its buttons line up with the blueprint again.
@@ -818,7 +852,8 @@ class ManagedSwitchConfig:
         self.buttons: list[ManagedSwitchConfigButton] = []
         self.enabled: bool = config.get('enabled', True)
         self.button_last_state: list = []
-        self.buildButtons( self.setBlueprint( blueprint, config.get('buttons') ) )
+        self.source_gesture_signatures = config.get('gesture_signatures')
+        self.buildButtons( self.setBlueprint( blueprint, config.get('buttons') or [] ) )
 
         self.listeners = []
 
@@ -840,26 +875,23 @@ class ManagedSwitchConfig:
             self._setError(f"Blueprint {self.blueprint} for {self.name} not loaded, check logs")
             return buttons_config
 
-        if not buttons_config:
+        after = gesture_signatures(blueprint)
+        before = self.source_gesture_signatures
+        shape_matches = [len(button['actions']) for button in buttons_config] == [len(actions) for actions in after]
+        if shape_matches and (before is None or before == after):
+            # A matching legacy layout can be used as evidence for subsequent reloads
+            # in this process. It is persisted only on an explicit configuration save.
+            self.source_gesture_signatures = after
             return buttons_config
 
-        if blueprint_only_grew( self.blueprint, buttons_config ):
-            # An update that only adds buttons or actions to a blueprint can be lined up
-            # again without touching anything the user configured, so do that instead of
-            # asking them to press "Fix" on every switch using it.
-            return reconcile_buttons_with_blueprint( self.blueprint, buttons_config )
+        if not any(action.get('sequence') for button in buttons_config for action in button['actions']):
+            return reconcile_buttons_with_blueprint(blueprint, [])
+        if (remapped := remap_gestures(blueprint, buttons_config, before, after)) is not None:
+            return remapped
 
-        if len(buttons_config) != len(self.blueprint.buttons):
-            self._setError(f"Blueprint {self.blueprint.id} mismatch for buttons on {self.name}")
-            self.is_mismatch = True
-            return buttons_config
-
-        for i in range(len(buttons_config)):
-            if len(buttons_config[i].get('actions')) != len(self.blueprint.buttons[i].actions):
-                self._setError(f"Blueprint {self.blueprint.id} mismatch for actions on {self.name}")
-                self.is_mismatch = True
-                return buttons_config
-
+        self._setError(f"Blueprint {blueprint.id} gesture mismatch for {self.name}")
+        self.is_mismatch = True
+        self.enabled = False
         return buttons_config
 
     def mergeVariables( self, data ):
@@ -873,22 +905,14 @@ class ManagedSwitchConfig:
         # unload (not just stop) the old ones to release their resources.
         self.unload_scripts()
         self.buttons = []
-        # No blueprint was loaded and is a string
-        if not self.valid_blueprint:
+        self.button_config = buttons_config
+        if not self.valid_blueprint or self.is_mismatch:
             return
 
-        for i in range(len(buttons_config)):
-            # Way to handle blueprint mismatch
-            try:
-                blueprint_button = self.blueprint.buttons[i]
-            except IndexError:
-                blueprint_button = BlueprintButton(self._hass, { 'actions': [] }, i)
-
+        for i, button in enumerate(buttons_config):
             self.buttons.append(
-                    ManagedSwitchConfigButton( self._hass, self.id, i, blueprint_button, buttons_config[i] )
+                    ManagedSwitchConfigButton( self._hass, self.id, i, self.blueprint.buttons[i], button )
                 )
-            if self.is_mismatch:
-                self.buttons[i].setInactive()
             self.button_last_state.append(None)
     
     def add_listener(self, callback):
@@ -906,16 +930,19 @@ class ManagedSwitchConfig:
     def monitored( self ) -> bool:
         return bool(self.listeners)
 
-    async def start(self): 
+    async def start(self, *, prepare=False):
+        """Bind listeners, optionally keeping events gated until persistence succeeds."""
         # Reset state for new instances as this should also be called as a restart
         self.stop()
-        if self._event_listeners or self._error or not self.enabled:
+        if self._event_listeners or self._error or not (self.enabled or prepare):
             return
 
         def _processIncoming( data, context ):
+            if not self.enabled:
+                return
 
             data.update({'variables': self.variables, 'switch_id': self.id, 'button_last_state': self.button_last_state.copy(), 'timestamp': time.time() })
-            if not self.enabled or not self._check_conditions( data ):
+            if not self._check_conditions( data ):
                 return
 
             button_index = -1
@@ -1016,6 +1043,8 @@ class ManagedSwitchConfig:
         res.pop('_hass')
         res.pop('_event_listeners')
         res.pop('listeners')
+        res.pop('button_config')
+        res.pop('source_gesture_signatures')
         return res
 
     # attr dict

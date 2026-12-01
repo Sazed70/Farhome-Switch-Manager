@@ -5,10 +5,10 @@ import os
 import pathlib
 import shutil
 
-from annotatedyaml.loader import load_yaml
 from homeassistant.components.mqtt.models import ReceiveMessage
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util.yaml import load_yaml_dict
 
 from .const import (
     BLUEPRINTS_FOLDER,
@@ -49,8 +49,11 @@ def _find_yaml_files( folder ):
     on a non-public symbol of a separately versioned package. Behaviour is preserved:
     recursive walk, sorted per directory, ignores dot-files/dot-dirs.
     """
+    def raise_walk_error(error):
+        raise error
+
     results = []
-    for root, dirs, files in os.walk(folder, topdown=True):
+    for root, dirs, files in os.walk(folder, topdown=True, onerror=raise_walk_error):
         dirs[:] = [d for d in dirs if not d.startswith('.')]
         for basename in sorted(files):
             if not basename.startswith('.') and basename.endswith('.yaml'):
@@ -59,15 +62,13 @@ def _find_yaml_files( folder ):
 
 async def load_blueprints( hass ):
     folder = pathlib.Path(hass.config.path(BLUEPRINTS_FOLDER, DOMAIN))
-    files = await hass.loop.run_in_executor(None, _find_yaml_files, folder)
-
-    results = []
-    def doFiles():
-        for f in files:
+    def read_catalog():
+        results = []
+        for f in _find_yaml_files(folder):
             try:
-                data = load_yaml(f)
-            except HomeAssistantError as ex:
-                LOGGER.error(str(ex))
+                data = load_yaml_dict(f)
+            except (HomeAssistantError, OSError) as ex:
+                LOGGER.error("Cannot load blueprint %s: %s", f, ex)
                 continue
             results.append({
                 'id': os.path.splitext(os.path.basename(f))[0],
@@ -76,9 +77,9 @@ async def load_blueprints( hass ):
                 ),
                 'data': data        
             })
-    
-    await hass.async_add_executor_job(doFiles)
-    return results
+        return results
+
+    return await hass.async_add_executor_job(read_catalog)
 
 def format_mqtt_message( message: ReceiveMessage):
     try:
@@ -123,10 +124,6 @@ def get_val_from_str(_string, _dict):
 
 def _get_blueprint( hass: HomeAssistant, id: str ):
     return hass.data[DOMAIN][CONF_BLUEPRINTS].get(id, id)
-
-async def _set_switch_config( hass: HomeAssistant, config ):
-    hass.data[DOMAIN][CONF_MANAGED_SWITCHES][config.id] = config
-    await config.start()
 
 def _get_switch_config( hass: HomeAssistant, _id: str ):
     return hass.data[DOMAIN][CONF_MANAGED_SWITCHES].get(_id)

@@ -1,11 +1,25 @@
 import json
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, CoreState, HomeAssistant
 from homeassistant.exceptions import Unauthorized
+from homeassistant.util.file import WriteError
 
+from custom_components.switch_manager import (
+    async_setup,
+    async_setup_entry,
+    async_unload_entry,
+)
+from custom_components.switch_manager.const import (
+    CONF_BLUEPRINTS,
+    CONF_MANAGED_SWITCHES,
+    CONF_STORE,
+    DOMAIN,
+)
 from custom_components.switch_manager.farhome.store import FarhomeStore
 from custom_components.switch_manager.farhome.types import config_snapshot, revision
 from custom_components.switch_manager.farhome.websocket import (
@@ -16,6 +30,117 @@ from custom_components.switch_manager.models import Blueprint
 
 
 class HomeAssistantBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_metadata_write_error_keeps_durable_revision(self):
+        with tempfile.TemporaryDirectory() as path:
+            hass = HomeAssistant(path)
+            try:
+                store = FarhomeStore(hass)
+                previous = await store.async_update(store.revision, {"controllers": {"desk": {"manual": True}}})
+                with (
+                    patch.object(store.storage, '_async_write_data', AsyncMock(side_effect=WriteError('disk full'))),
+                    self.assertRaises(OSError),
+                ):
+                    await store.async_update(previous, {"controllers": {"desk": None}})
+                self.assertEqual(store.revision, previous)
+                reloaded = FarhomeStore(hass)
+                await reloaded.async_load()
+                self.assertEqual(reloaded.revision, previous)
+            finally:
+                await hass.async_stop(force=True)
+
+    async def test_metadata_write_cannot_succeed_when_core_defers_to_shutdown(self):
+        with tempfile.TemporaryDirectory() as path:
+            hass = HomeAssistant(path)
+            try:
+                store = FarhomeStore(hass)
+                previous = store.revision
+                hass.state = CoreState.stopping
+                with self.assertRaises(OSError):
+                    await store.async_update(previous, {"controllers": {"desk": {"manual": True}}})
+                self.assertEqual(store.revision, previous)
+                reloaded = FarhomeStore(hass)
+                await reloaded.async_load()
+                self.assertEqual(reloaded.revision, previous)
+            finally:
+                hass.state = CoreState.not_running
+                await hass.async_stop(force=True)
+
+    async def async_setup_catalog(self, root):
+        hass = HomeAssistant(root)
+        self.addAsyncCleanup(hass.async_stop, force=True)
+        folder = Path(hass.config.path('blueprints', DOMAIN))
+        folder.mkdir(parents=True)
+        (folder / 'valid.yaml').write_text(
+            'name: Valid\nservice: Test\nevent_type: test_press\nidentifier_key: key\n'
+            'buttons:\n  - actions:\n      - title: single\n',
+            encoding='utf-8',
+        )
+        with patch('custom_components.switch_manager.async_migrate', AsyncMock()):
+            await async_setup(hass, {})
+        self.enterContext(patch('custom_components.switch_manager.async_bind_blueprint_images', AsyncMock()))
+        return hass, folder
+
+    async def async_start_catalog_controller(self, hass):
+        data = {'name': 'Desk', 'enabled': True, 'blueprint': 'valid',
+                'identifier': 'desk', 'variables': {}, 'rotate': 0,
+                'buttons': [{'actions': [{'mode': 'single', 'sequence': []}]}]}
+        await hass.data[DOMAIN][CONF_STORE].async_write_config('0', data)
+        await hass.services.async_call(DOMAIN, 'reload', blocking=True)
+
+    async def test_reload_skips_invalid_blueprints_and_keeps_valid_controller(self):
+        with tempfile.TemporaryDirectory() as path:
+            hass, folder = await self.async_setup_catalog(path)
+            await self.async_start_catalog_controller(hass)
+            (folder / 'bad-yaml.yaml').write_text('buttons: [', encoding='utf-8')
+            (folder / 'bad-root.yaml').write_text('- wrong type\n', encoding='utf-8')
+            with self.assertLogs('custom_components.switch_manager', level='ERROR') as logs:
+                await hass.services.async_call(DOMAIN, 'reload', blocking=True)
+            self.assertTrue(any('bad-yaml' in message for message in logs.output))
+            self.assertTrue(any('bad-root' in message for message in logs.output))
+            self.assertEqual(set(hass.data[DOMAIN][CONF_BLUEPRINTS]), {'valid'})
+            self.assertTrue(hass.data[DOMAIN][CONF_MANAGED_SWITCHES]['0'].enabled)
+            self.assertEqual(hass.bus.async_listeners()['test_press'], 1)
+
+    async def test_catalog_read_failure_keeps_previous_listener(self):
+        with tempfile.TemporaryDirectory() as path:
+            hass, folder = await self.async_setup_catalog(path)
+            await self.async_start_catalog_controller(hass)
+            previous = hass.data[DOMAIN][CONF_MANAGED_SWITCHES]['0']
+            folder.rename(folder.with_name('catalog-offline'))
+            with self.assertRaises(FileNotFoundError):
+                await hass.services.async_call(DOMAIN, 'reload', blocking=True)
+            self.assertIs(hass.data[DOMAIN][CONF_MANAGED_SWITCHES]['0'], previous)
+            self.assertEqual(hass.bus.async_listeners()['test_press'], 1)
+
+    async def test_reload_after_unload_does_not_restart_controller(self):
+        with tempfile.TemporaryDirectory() as path:
+            hass, _ = await self.async_setup_catalog(path)
+            await self.async_start_catalog_controller(hass)
+            with patch('custom_components.switch_manager.async_remove_view'):
+                await async_unload_entry(hass, SimpleNamespace())
+            await hass.services.async_call(DOMAIN, 'reload', blocking=True)
+            self.assertEqual(hass.data[DOMAIN][CONF_MANAGED_SWITCHES], {})
+            self.assertNotIn('test_press', hass.bus.async_listeners())
+
+    async def test_administrative_services_check_user_context(self):
+        with tempfile.TemporaryDirectory() as path:
+            hass, _ = await self.async_setup_catalog(path)
+            hass.auth = SimpleNamespace(async_get_user=AsyncMock(
+                side_effect=lambda user_id: SimpleNamespace(is_admin=user_id == 'admin')
+            ))
+            runtime = SimpleNamespace(variables={}, mergeVariables=lambda values: runtime.variables.update(values))
+            hass.data[DOMAIN][CONF_MANAGED_SWITCHES]['0'] = runtime
+            data = {'switch_id': '0', 'variables': {'desired': 1}}
+            for service, service_data in [('set_variables', data), ('reload', {})]:
+                with self.subTest(service=service), self.assertRaises(Unauthorized):
+                    await hass.services.async_call(
+                        DOMAIN, service, service_data, blocking=True, context=Context(user_id='user')
+                    )
+            self.assertEqual(runtime.variables, {})
+            await hass.services.async_call(DOMAIN, 'set_variables', data, blocking=True, context=Context(user_id='admin'))
+            await hass.services.async_call(DOMAIN, 'set_variables', {**data, 'variables': {'internal': True}}, blocking=True)
+            self.assertEqual(runtime.variables, {'desired': 1, 'internal': True})
+
     async def test_real_homeassistant_storage_survives_reload(self):
         with tempfile.TemporaryDirectory() as path:
             hass = HomeAssistant(path)
@@ -50,18 +175,6 @@ class HomeAssistantBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(errors, [])
 
     async def test_unload_and_setup_entry_restores_switches(self):
-        from unittest.mock import AsyncMock, patch
-
-        from custom_components.switch_manager import (
-            async_setup_entry,
-            async_unload_entry,
-        )
-        from custom_components.switch_manager.const import (
-            CONF_MANAGED_SWITCHES,
-            CONF_STORE,
-            DOMAIN,
-        )
-
         with tempfile.TemporaryDirectory() as path:
             hass = HomeAssistant(path)
             try:

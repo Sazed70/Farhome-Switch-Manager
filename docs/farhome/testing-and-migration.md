@@ -33,6 +33,12 @@ Nessuna release applicativa.
 - Configurazioni con `is_mismatch` mostrano un avviso dedicato e il pulsante
   **Allinea al blueprint** per riallineare i pulsanti al blueprint corrente senza
   passare all’editor legacy.
+  Il salvataggio registra le firme della sorgente, delle condizioni e del rilascio
+  dei gesti. Un reload trasferisce le sequenze solo se i gesti corrispondono in
+  modo univoco. Se la corrispondenza è incerta, le sequenze restano consultabili
+  e il controller non riceve eventi. Il riallineamento esplicito lascia il controller
+  disattivato e viene rifiutato se eliminerebbe azioni configurate. In quel caso,
+  ripristinare il blueprint precedente per esaminare le sequenze.
 - Sequenze non completamente riconosciute restano avanzate e passano all’editor
   HA corrente. La sostituzione rapida è esplicita e riguarda un solo gesto.
   L’editor nuovo non invia azioni a luci, ventilatori o prese durante la configurazione.
@@ -132,6 +138,24 @@ Gli editor Farhome e originale condividono un blocco e revisioni della configura
 Metadati e configurazione sono due Store: in caso di errore si compensa solo la
 propria revisione dei metadati; un errore di compensazione è esplicito e non attiva
 una nuova configurazione. Non è una transazione fra file resistente a ogni crash.
+
+I due Store verificano la rilettura dopo la scrittura e rifiutano nuove scritture
+quando Home Assistant passa in arresto. Per salvare o attivare un controller si
+preparano i listener con le azioni sospese, poi si confermano i dati su disco.
+Se la preparazione MQTT fallisce, le sottoscrizioni parziali vengono rimosse e
+restano validi i dati precedenti. Il reload legge il catalogo prima di smontare i
+listener. I singoli YAML invalidi vengono segnalati e scartati. Se il catalogo
+non è leggibile, i controller già in esecuzione restano attivi. Dopo lo
+scaricamento dell’integrazione il servizio reload non riavvia i controller.
+Le chiamate utente a `reload` e `set_variables` richiedono un amministratore.
+Le chiamate interne di Home Assistant senza utente restano disponibili.
+
+Al primo avvio, per una configurazione storica senza firme e con la stessa
+struttura del blueprint, viene mantenuto l’abbinamento esistente. Su questi
+dati il primo avvio può riconoscere variazioni nel numero di pulsanti o gesti,
+ma non un riordino avvenuto in precedenza a parità di struttura. Il successivo
+salvataggio registra le firme. Un reload nello stesso processo può usare anche
+le firme del blueprint già in memoria.
 
 La collezione input_select usa il normale salvataggio differito HA. Il test verifica
 persistenza dopo chiusura/ricaricamento, senza scrivere direttamente `.storage`.

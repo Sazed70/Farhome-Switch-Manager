@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock, patch
 
 from homeassistant.components.automation.const import DATA_COMPONENT
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import Unauthorized
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.util.file import WriteError
 
 from custom_components.switch_manager.connections import async_setup_connections
 from custom_components.switch_manager.const import (
@@ -43,6 +44,9 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
         registry = SimpleNamespace(async_get=lambda device_id: SimpleNamespace(id=device_id) if device_id == "device" else None)
         self.registry_patch = patch('custom_components.switch_manager.farhome.config_service.dr.async_get', return_value=registry)
         self.registry_patch.start()
+        self.mqtt_subscribe = self.enterContext(
+            patch('custom_components.switch_manager.models.mqtt_subscribe', AsyncMock(return_value=lambda: None))
+        )
 
     async def asyncTearDown(self):
         self.registry_patch.stop()
@@ -115,12 +119,124 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
         updated["id"] = initial["config_id"]
         updated["name"] = "Must not replace"
         with (
-            patch.object(self.store.store, 'async_save', AsyncMock(side_effect=OSError('disk full'))),
+            patch.object(self.store.store, '_async_write_data', AsyncMock(side_effect=WriteError('disk full'))),
             self.assertRaisesRegex(ValueError, "persistence_failed"),
         ):
             await async_save_config(self.hass, updated, None, initial["revision"])
         self.assertIs(self.hass.data[DOMAIN][CONF_MANAGED_SWITCHES][initial["config_id"]], old_runtime)
         self.assertEqual(old_runtime.name, 'Desk')
+
+    async def test_mqtt_partial_subscription_failure_leaves_switch_disabled(self):
+        initial = await self.create({'device_id': 'device', 'verified': True})
+        subscriptions = set()
+
+        async def subscribe(hass, topic, callback):
+            if not topic.endswith('/action'):
+                raise HomeAssistantError('MQTT unavailable')
+            subscriptions.add(topic)
+            return lambda: subscriptions.remove(topic)
+
+        self.mqtt_subscribe.side_effect = subscribe
+        with (
+            self.assertLogs('custom_components.switch_manager', level='ERROR'),
+            self.assertRaisesRegex(ValueError, 'activation_failed'),
+        ):
+            await async_set_enabled(self.hass, initial['config_id'], True, initial['revision'], True)
+        self.assertEqual(subscriptions, set())
+        self.assertEqual(await async_read_config(self.hass, initial['config_id']), initial)
+        reloaded = SwitchManagerStore(self.hass)
+        await reloaded.load()
+        self.assertFalse(reloaded.plain_config(initial['config_id'])['enabled'])
+
+    async def test_prepared_listener_ignores_events_until_save_commits(self):
+        ran = []
+        subscribers = {}
+
+        async def record(call):
+            ran.append(call.service)
+
+        async def subscribe(hass, topic, callback):
+            subscribers[topic] = callback
+            return lambda: subscribers.pop(topic)
+
+        self.hass.services.async_register('synthetic', 'record', record)
+        self.mqtt_subscribe.side_effect = subscribe
+        draft = self.draft()
+        draft['buttons'][0]['actions'][0]['sequence'] = [{'action': 'synthetic.record'}]
+        initial = await async_save_config(self.hass, draft, {'device_id': 'device', 'verified': True}, None)
+        writing, proceed = asyncio.Event(), asyncio.Event()
+        real_save = self.store.store.async_save
+
+        async def wait_then_save(data):
+            writing.set()
+            await proceed.wait()
+            await real_save(data)
+
+        topic = draft['identifier']
+        press = SimpleNamespace(topic=topic, payload='single', retain=False)
+        with patch.object(self.store.store, 'async_save', wait_then_save):
+            activation = asyncio.create_task(
+                async_set_enabled(self.hass, initial['config_id'], True, initial['revision'], True)
+            )
+            try:
+                await asyncio.wait_for(writing.wait(), timeout=2)
+                subscribers[topic](press)
+                await self.hass.async_block_till_done()
+                self.assertEqual(ran, [])
+            finally:
+                proceed.set()
+                await activation
+
+        subscribers[topic](press)
+        await self.hass.async_block_till_done()
+        self.assertEqual(ran, ['record'])
+
+    async def test_saved_gesture_moves_only_to_a_unique_matching_signature(self):
+        blueprint = self.hass.data[DOMAIN][CONF_BLUEPRINTS]['synthetic']
+        draft = self.draft()
+        draft['buttons'][0]['actions'][0]['sequence'] = [{'delay': 1}]
+        saved = await async_save_config(self.hass, draft, None, None)
+        config_id = saved['config_id']
+        reloaded = SwitchManagerStore(self.hass)
+        await reloaded.load()
+        self.hass.data[DOMAIN][CONF_STORE] = reloaded
+        for titles, mismatch, sequences in [
+            (['double', 'single'], False, [[], [{'delay': 1}]]),
+            (['double'], True, [[{'delay': 1}]]),
+            (['single', 'single'], True, [[{'delay': 1}]]),
+        ]:
+            with self.subTest(titles=titles):
+                catalog = {**blueprint.as_dict(), 'buttons': [{'actions': [
+                    {'title': title, 'conditions': []} for title in titles
+                ]}]}
+                changed = Blueprint(self.hass, blueprint.id, catalog, False)
+                self.hass.data[DOMAIN][CONF_MANAGED_SWITCHES][config_id].unload()
+                with patch('custom_components.switch_manager.models.LOGGER.error'):
+                    self.hass.data[DOMAIN][CONF_MANAGED_SWITCHES][config_id] = ManagedSwitchConfig(
+                        self.hass, changed, config_id, reloaded.plain_config(config_id)
+                    )
+                current = (await async_read_config(self.hass, config_id))['config']
+                self.assertEqual(current['is_mismatch'], mismatch)
+                self.assertEqual([action['sequence'] for action in current['buttons'][0]['actions']], sequences)
+
+    async def test_legacy_mismatch_preserves_sequence_and_blocks_activation(self):
+        data = self.draft()
+        data['buttons'][0]['actions'].append({'mode': 'single', 'sequence': [{'delay': 1}]})
+        data['enabled'] = True
+        blueprint = self.hass.data[DOMAIN][CONF_BLUEPRINTS]['synthetic']
+        await self.store.async_write_config('9', data)
+        with self.assertLogs('custom_components.switch_manager', level='ERROR'):
+            runtime = ManagedSwitchConfig(self.hass, blueprint, '9', data)
+        self.hass.data[DOMAIN][CONF_MANAGED_SWITCHES]['9'] = runtime
+        current = await async_read_config(self.hass, '9')
+        self.assertTrue(current['config']['is_mismatch'])
+        self.assertFalse(current['config']['enabled'])
+        self.assertEqual(current['config']['buttons'][0]['actions'][1]['sequence'], [{'delay': 1}])
+        with self.assertRaisesRegex(ValueError, 'validation_error'):
+            await async_save_config(self.hass, current['config'], None, current['revision'], fix_mismatch=True)
+        with self.assertRaisesRegex(ValueError, 'activation_blocked'):
+            await async_set_enabled(self.hass, '9', True, current['revision'], manual_confirmation=True)
+        self.assertEqual(await async_read_config(self.hass, '9'), current)
 
     async def test_partial_metadata_failure_never_enables_new_config(self):
         self.metadata_disk.fail = True
@@ -309,7 +425,7 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done(wait_background_tasks=True)
         self.assertEqual(bad_errors[0][1], "action_failed")
 
-    async def test_replace_runtime_unloads_old_and_start_waits_for_scripts(self):
+    async def test_runtime_waits_for_scripts_and_retains_previous_config_on_failed_start(self):
         # Slow script creation must complete before start() returns.
         gate = asyncio.Event()
         from custom_components.switch_manager.models import (
@@ -337,7 +453,7 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
             listen_mock.assert_awaited_once()
             cfg.unload()
 
-        # _replace_runtime failure unloads old switch instead of leaving scripts loaded.
+        # A failed startup must leave the previous configuration in place.
         initial = await self.create()
         old_runtime = self.hass.data[DOMAIN][CONF_MANAGED_SWITCHES][initial["config_id"]]
         updated = self.draft()
@@ -346,6 +462,7 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(old_runtime, "unload", wraps=old_runtime.unload) as old_unload, patch.object(
             ManagedSwitchConfig, "start", AsyncMock(side_effect=RuntimeError("boom"))
         ):
-            with self.assertRaisesRegex(ValueError, "partial_write"):
+            with self.assertRaisesRegex(ValueError, "activation_failed"):
                 await async_save_config(self.hass, updated, None, initial["revision"])
-            old_unload.assert_called_once()
+            old_unload.assert_not_called()
+        self.assertEqual(await async_read_config(self.hass, initial["config_id"]), initial)
