@@ -74,7 +74,7 @@ const extra={
   blueprint_change_identifier:['Inserisci l’identificatore eventi del nuovo blueprint.','Enter the new blueprint’s event identifier.'],
   blueprint_suggested:['Blueprint suggerito','Suggested blueprint'],
   blueprint_assigned:['Blueprint associato','Assigned blueprint'],
-  blueprint_model_match:['Corrisponde al modello rilevato da Zigbee2MQTT.','Matches the model detected by Zigbee2MQTT.'],
+  blueprint_model_match:['Corrisponde al modello rilevato.','Matches the detected model.'],
   blueprint_mode_match:['Corrisponde al modello e alla modalità Zigbee2MQTT','Matches the model and Zigbee2MQTT mode'],
   blueprint_mode_unknown:['La modalità Zigbee2MQTT non è ancora disponibile. Scegli il profilo in base alla modalità del dispositivo.','The Zigbee2MQTT mode is not available yet. Choose the profile for the device mode.'],
   blueprint_if_event:['Se è in modalità eventi (event)','If set to event mode'],

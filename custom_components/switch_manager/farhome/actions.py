@@ -64,7 +64,7 @@ def validate_quick_action(hass, value):
         if entity is None:
             raise ValueError('unknown_target')
         features = entity.attributes.get('supported_features', 0)
-        features = features if type(features) is int else 0
+        features = int(features) if isinstance(features, int) and not isinstance(features, bool) else 0
         color_modes = entity.attributes.get('supported_color_modes', [])
         color_modes = color_modes if isinstance(color_modes, (list, tuple, set)) else ()
         brightness = any(mode in color_modes for mode in ('brightness', 'color_temp', 'white', *COLOR_MODES))

@@ -2,6 +2,7 @@ import tempfile
 import unittest
 
 from homeassistant.components.fan.const import FanEntityFeature
+from homeassistant.components.light.const import LightEntityFeature
 from homeassistant.core import HomeAssistant
 
 from custom_components.switch_manager.farhome.actions import validate_quick_action
@@ -29,9 +30,21 @@ class QuickActionValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result,{'mode':'restart','sequence':[{'action':'fan.increase_speed','target':{'entity_id':'fan.air'},'data':{'percentage_step':10}}]})
 
     def test_real_feature_enum_is_supported(self):
-        self.hass.states.async_set('fan.air','off',{'supported_features':FanEntityFeature.SET_SPEED|FanEntityFeature.TURN_ON|FanEntityFeature.TURN_OFF})
-        result=validate_quick_action(self.hass,{'domain':'fan','kind':'increase','entity_id':'fan.air','step':10,'mode':'single'})
-        self.assertEqual(result['sequence'][0]['action'],'fan.increase_speed')
+        self.hass.states.async_set('fan.enum_air', 'off', {'supported_features': FanEntityFeature.SET_SPEED | FanEntityFeature.TURN_ON | FanEntityFeature.TURN_OFF})
+        self.assertIs(type(self.hass.states.get('fan.enum_air').attributes['supported_features']), FanEntityFeature)
+        result = validate_quick_action(self.hass, {'domain': 'fan', 'kind': 'increase', 'entity_id': 'fan.enum_air', 'step': 10, 'mode': 'single'})
+        self.assertEqual(result['sequence'][0]['action'], 'fan.increase_speed')
+
+        self.hass.states.async_set('light.enum_bulb', 'on', {'supported_color_modes': ['color_temp', 'xy'], 'supported_features': LightEntityFeature.TRANSITION})
+        self.assertIs(type(self.hass.states.get('light.enum_bulb').attributes['supported_features']), LightEntityFeature)
+        light_result = validate_quick_action(self.hass, {'domain': 'light', 'kind': 'decrease', 'entity_id': 'light.enum_bulb', 'step': 5, 'transition': 0.5, 'mode': 'queued'})
+        self.assertEqual(light_result['sequence'][0]['data'], {'brightness_step_pct': -5, 'transition': 0.5})
+
+        for idx, bad_features in enumerate((LightEntityFeature.EFFECT, True, None, '32', 32.0)):
+            entity_id = f'light.bad_features_{idx}'
+            self.hass.states.async_set(entity_id, 'on', {'supported_color_modes': ['color_temp'], 'supported_features': bad_features})
+            with self.subTest(bad_features=bad_features), self.assertRaisesRegex(ValueError, 'unsupported_transition'):
+                validate_quick_action(self.hass, {'domain': 'light', 'kind': 'increase', 'entity_id': entity_id, 'step': 5, 'transition': 0.5, 'mode': 'queued'})
 
     def test_backend_rejects_speed_without_device_capability(self):
         with self.assertRaisesRegex(ValueError,'unsupported_speed'):
