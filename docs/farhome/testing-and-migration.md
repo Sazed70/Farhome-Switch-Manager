@@ -218,11 +218,15 @@ gesti ha un identificatore distinto.
 
 Home Assistant ha segnalato che l’accesso a `device_registry.devices.values()`
 usato per l’inventario è deprecato, con rimozione annunciata per Core `2027.9.0`.
-Il commit `0469742` itera direttamente il registro; `hacs.json` allinea quindi il
-requisito minimo a Home Assistant `2026.9.0`. Il test con Home Assistant Core
-`2026.11.0` registra un dispositivo reale nel `DeviceRegistry` e verifica che
+Il commit `0469742` itera direttamente il registro. Il minimo dichiarato in
+`hacs.json` è Home Assistant Core `2026.11.0`, versione usata per la suite completa.
+Il test registra un dispositivo reale nel `DeviceRegistry` e verifica che
 `async_snapshot` lo esponga in `available_devices` senza quell’avviso. La prova
 su VM 103 riguarda la revisione `95c1189`.
+
+Il 1° dicembre il file corretto è stato copiato sulla VM 103 e la configurazione
+ha superato `ha core check`. Core caricherà il modulo corretto al prossimo
+riavvio ordinario.
 
 La verifica HACS mantiene i controlli dell’integrazione. Il workflow esclude
 `issues` e `topics`, requisiti del catalogo estranei all’uso previsto del fork.
