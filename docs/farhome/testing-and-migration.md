@@ -198,6 +198,29 @@ ricontrollati dopo aggiornamenti HA. Gli endpoint sono amministrativi.
 Una prova pilota ha verificato click singolo e doppio click. Il dominio resta
 `switch_manager`, condiviso con l’integrazione originale.
 
-La verifica HACS ereditata controlla anche i requisiti per la pubblicazione nel
-catalogo. Sul fork segnala che mancano i topic richiesti e che le issue sono
-disabilitate. Queste condizioni riguardano la pubblicazione nel catalogo.
+## Verifica su Home Assistant del 1° dicembre 2026
+
+La revisione `95c1189` è stata installata su Home Assistant Core `2026.11.3`
+dopo aver verificato una copia di ripristino del componente, degli archivi Farhome
+e della configurazione degli helper. I 422 file del componente installato
+corrispondono a Git. Dopo il riavvio Core è tornato in stato `RUNNING`, il bundle
+servito aveva l’impronta prevista e l’API del pannello ha restituito la
+configurazione attiva della manopola `ZG-101ZD` con il selettore di tre luci.
+
+Sul dispositivo fisico un click singolo, ricevuto sui due topic Zigbee2MQTT, ha
+avanzato il selettore una sola volta. Entrambi i toggle di feedback sono stati
+osservati sulla luce appena selezionata, a circa 473 ms di distanza. Una rotazione
+a sinistra ha ridotto la luminosità della stessa luce da 255 a 230 e una rotazione
+a destra l’ha riportata a 255. Durante due cicli sullo stesso dispositivo, il
+doppio click ha acceso le due luci osservate dell’area e la pressione prolungata
+le ha spente. La terza luce del selettore, assegnata a un’altra area in Home
+Assistant, è rimasta accesa. Il selettore ha mantenuto la stessa luce attiva.
+
+Home Assistant ha segnalato che l’accesso a `device_registry.devices.values()`
+usato per l’inventario è deprecato, con rimozione annunciata per Core `2027.9.0`.
+Il commit `0469742` itera direttamente il registro. Un test con Home Assistant
+Core `2026.11.0` verifica che l’inventario si carichi senza quell’avviso. La prova
+su VM 103 riguarda la revisione `95c1189`.
+
+La verifica HACS mantiene i controlli dell’integrazione. Il workflow esclude
+`issues` e `topics`, requisiti del catalogo estranei all’uso previsto del fork.
